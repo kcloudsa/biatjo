@@ -102,11 +102,22 @@ export const promoteDueScheduledTrips = async (io: Server) => {
   );
   for (const { _id } of due) {
     // Conditional update: safe against concurrent cancel / multiple instances
-    const trip = await Trip.findOneAndUpdate(
-      { _id, status: 'scheduled' },
-      { $set: { status: 'accepted' } },
-      { new: true },
-    );
+    let trip;
+    try {
+      trip = await Trip.findOneAndUpdate(
+        { _id, status: 'scheduled' },
+        { $set: { status: 'accepted' } },
+        { new: true },
+      );
+    } catch (err: any) {
+      // The driver still has another active trip (one_active_trip_per_driver):
+      // keep it scheduled; the next run (every minute) tries again.
+      if (err?.code === 11000) {
+        logger.warn(`Scheduled trip ${String(_id)} not promoted: driver busy with another active trip`);
+        continue;
+      }
+      throw err;
+    }
     if (!trip) continue;
     const tripId = String(trip._id);
     const payload = {

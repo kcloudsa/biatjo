@@ -7,6 +7,7 @@ export interface IOffer extends Document {
   amount: number;
   role: 'driver' | 'rider';
   status: 'negotiating' | 'accepted' | 'cancelled';
+  expiresAt?: Date;
   createdAt: Date;
   updatedAt: Date;
 }

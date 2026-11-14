@@ -13,6 +13,8 @@ const OfferSchema = new Schema<IOffer>(
       enum: ['negotiating', 'accepted', 'cancelled'],
       default: 'negotiating',
     },
+    // Optional: an offer cannot be accepted after this time (OFFER_TTL_MS).
+    expiresAt: { type: Date },
   },
   { timestamps: true },
 );

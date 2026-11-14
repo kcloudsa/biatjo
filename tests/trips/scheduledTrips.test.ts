@@ -26,7 +26,8 @@ import {
 
 const MIN = 60 * 1000;
 const DB_URI =
-  process.env.TEST_DB_URI || 'mongodb://127.0.0.1:27017/byatjo_jest_scheduled';
+  // Per-process database: parallel runs (e.g. an IDE jest --watch) must not drop each other's data.
+  process.env.TEST_DB_URI || `mongodb://127.0.0.1:27017/byatjo_jest_scheduled_${process.pid}`;
 
 describe('scheduled trip helpers', () => {
   it('normalizeTripTime converts seconds to ms and rejects invalid values', () => {
@@ -172,6 +173,7 @@ describe('scheduled trips over sockets', () => {
     const res = await accept(driver, r.tripId);
     expect(res.success).toBe(true);
     expect(res.trip.status).toBe('accepted');
+    ids.now = r.tripId;
   });
 
   itDb('rejects an overlapping scheduled trip for the same driver', async () => {
@@ -203,10 +205,27 @@ describe('scheduled trips over sockets', () => {
       { $set: { tripTime: Math.floor((Date.now() + 5 * MIN) / 1000) } },
     );
 
+    // While the driver is busy with the immediate trip, nothing is promoted
+    await promoteDueScheduledTrips(io);
+    expect((await Trip.findById(ids.t1))!.status).toBe('scheduled');
+    expect((await Trip.findById(ids.t4))!.status).toBe('scheduled');
+    await Trip.updateOne({ _id: ids.now }, { $set: { status: 'completed' } });
+
     await promoteDueScheduledTrips(io);
 
-    expect((await Trip.findById(ids.t1))!.status).toBe('accepted');
-    expect((await Trip.findById(ids.t4))!.status).toBe('accepted');
+    // Both are due, but a driver holds at most ONE active trip
+    // (one_active_trip_per_driver): one is promoted, the other waits.
+    const s1 = (await Trip.findById(ids.t1))!.status;
+    const s4 = (await Trip.findById(ids.t4))!.status;
+    expect([s1, s4].sort()).toEqual(['accepted', 'scheduled']);
+    const first = s1 === 'accepted' ? ids.t1 : ids.t4;
+    const second = first === ids.t1 ? ids.t4 : ids.t1;
+
+    // When the first trip is over, the next run promotes the waiting one
+    await Trip.updateOne({ _id: first }, { $set: { status: 'completed' } });
+    await promoteDueScheduledTrips(io);
+    expect((await Trip.findById(second))!.status).toBe('accepted');
+    ids.active = second;
 
     const dueIds = () =>
       rider.events.filter((e) => e.ev === 'trip:scheduled_due').map((e) => e.p.tripId);
@@ -227,15 +246,15 @@ describe('scheduled trips over sockets', () => {
 
     const sync = () => driver.events.filter((e) => e.ev === 'trip:sync').pop()?.p;
     expect(await waitFor(() => !!sync())).toBe(true);
-    const t1 = sync().trips.find((t: any) => t._id === ids.t1);
+    const t1 = sync().trips.find((t: any) => t._id === ids.active);
     expect(t1?.status).toBe('accepted');
 
     // driver is back in the trip room: room broadcasts reach them
     const before = driver.events.length;
-    await call(rider, 'trip:update', { tripId: ids.t1, status: 'requested' });
+    await call(rider, 'trip:update', { tripId: ids.active, status: 'requested' });
     expect(
       await waitFor(() =>
-        driver.events.slice(before).some((e) => e.ev === 'trip:update' && e.p.tripId === ids.t1),
+        driver.events.slice(before).some((e) => e.ev === 'trip:update' && e.p.tripId === ids.active),
       ),
     ).toBe(true);
   });

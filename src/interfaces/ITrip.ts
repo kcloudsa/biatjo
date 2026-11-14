@@ -54,4 +54,17 @@ export interface ITrip extends Document {
   completedAt?: Date;
   lastDriverLocation?: ILocation;
   fareOverride?: { amount: number; previousFare?: number; by: string; reason: string; at: Date };
+  riderOffer?: { amount: number; version: number; at?: Date };
+  acceptedAt?: Date;
+  acceptance?: {
+    captainId: string;
+    at: Date;
+    fare: number;
+    fareSource: string;
+    riderOfferVersion?: number;
+    offerId?: string;
+    channel?: string;
+    idempotencyKey?: string;
+  };
+  version?: number;
 }

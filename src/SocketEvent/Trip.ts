@@ -10,7 +10,10 @@ import { logger } from '../../Utils/Logger';
 import { validateBase } from '../validation/offer/index';
 import OfferModel from '../models/offerModel';
 import { notAllowed, requireDriver, requireIdentity } from './socketAuth';
-import { DRIVERS_ONLINE_ROOM } from './UserIdentify';
+import type { Dispatcher } from '../dispatch/Dispatcher';
+import { toAck, type AcceptanceService } from '../acceptance/AcceptanceService';
+import { refreshCaptainAvailability } from '../acceptance/availability';
+import { normalizeAmount } from '../lib/money';
 
 import {
   ACTIVE_TRIP_STATUSES,
@@ -174,7 +177,7 @@ export const DRIVER_ONLY_STATUSES = [
 //     io.close();
 //   });
 // };
-export default (io: Server, socket: Socket) => {
+export default (io: Server, socket: Socket, dispatcher: Dispatcher, acceptance: AcceptanceService) => {
   // rider socket handler (no cb / no ack)
   // socket.on('rider:request_trip', async (data: any) => {
   //   try {
@@ -409,6 +412,8 @@ export default (io: Server, socket: Socket) => {
       }
 
       const startingFare = typeof initialFare === 'number' ? initialFare : 0;
+      // The rider's price, versioned: captains accept exactly this offer.
+      const riderOfferAmount = startingFare > 0 ? normalizeAmount(startingFare) : null;
 
       const trip = await Trip.create({
         riderId,
@@ -424,80 +429,16 @@ export default (io: Server, socket: Socket) => {
         fare: startingFare,
         negotiationCount: startingFare > 0 ? 1 : 0,
         lastOfferBy: startingFare > 0 ? 'rider' : null,
+        riderOffer: riderOfferAmount ? { amount: riderOfferAmount, version: 1, at: new Date() } : undefined,
       });
 
       const tripId = (trip._id as mongoose.Types.ObjectId).toString();
       const roomName = tripRoom(tripId);
       // rider joins trip room
       socket.join(roomName);
-      // notify only drivers interested? (for now broadcast to all drivers)
-      io.to(DRIVERS_ONLINE_ROOM).emit('trip:new', {
-        tripId,
-        riderId,
-        pickup,
-        dropoff,
-        loadDescription,
-        loadWeight,
-        carKind,
-        transportType,
-        isScheduled,
-        tripTime,
-        status: trip.status,
-        initialFare: initialFare ? initialFare : 0,
-      });
-      const pickupPoint = {
-        type: 'Point',
-        coordinates: [pickup.lng, pickup.lat],
-      };
-
-      // Dynamic radius search (same as HTTP)
-      const maxRadiusKm = 50;
-      const stepKm = 0.5;
-      let radiusKm = stepKm;
-      let nearbyDrivers: any[] = [];
-
-      while (radiusKm <= maxRadiusKm && nearbyDrivers.length === 0) {
-        const radiusMeters = radiusKm * 1000;
-        nearbyDrivers = await Driver.find({
-          online: true,
-          location: {
-            $near: {
-              $geometry: pickupPoint,
-              $maxDistance: radiusMeters,
-            },
-          },
-        });
-
-        if (nearbyDrivers.length === 0) radiusKm += stepKm;
-      }
-
-      const foundRadiusKm = nearbyDrivers.length ? radiusKm : null;
-
-      const payload = {
-        tripId,
-        riderId,
-        pickup,
-        dropoff,
-        loadDescription,
-        loadWeight,
-        carKind,
-        transportType,
-        isScheduled,
-        tripTime,
-        status: trip.status,
-        fare: trip.fare,
-        negotiationCount: trip.negotiationCount,
-        searchRadiusKm: foundRadiusKm,
-        nearbyDrivers: nearbyDrivers.map((d) => ({
-          driverId: d.driverId,
-          lastLocation: d.lastLocation,
-        })),
-      };
-
-      // Requesting rider + online drivers only (was broadcast to every client,
-      // exposing pickup/dropoff to other riders)
-      socket.emit('rider:request_trip', payload);
-      io.to(DRIVERS_ONLINE_ROOM).emit('rider:request_trip', payload);
+      // Distribution (legacy broadcast or H3 waves, DISPATCH_STRATEGY);
+      // the rider gets rider:request_trip with the nearby-captain summary.
+      const payload = await dispatcher.onTripRequested(trip as any);
       cb?.({ success: true, trip, ...payload });
     } catch (err) {
       console.error('Error in rider:request_trip', err);
@@ -511,147 +452,31 @@ export default (io: Server, socket: Socket) => {
    */
   socket.on('trip:accept', async (data, cb?: any) => {
     try {
-      const { tripId, driverId, riderId, amount } = data || {};
+      const { tripId, driverId, riderId, amount, offerVersion, idempotencyKey } = data || {};
 
-      if (!tripId || !driverId || !riderId || !amount) {
-        const err = 'tripId, driverId, riderId and amount are required';
-        cb?.({
-          success: false,
-          err,
-        });
-        logger.error(err);
-        return;
-      }
-      if (typeof amount !== 'number' || Number.isNaN(amount) || amount <= 0) {
-        const err = 'amount must be a positive number';
+      if (!tripId || !driverId || !riderId) {
+        const err = 'tripId, driverId and riderId are required';
         cb?.({ success: false, err, error: err });
         return;
       }
-      // Only a captain can accept, and only for themselves
-      if (!requireDriver(socket, cb, driverId)) return;
+      // Only a captain can accept, and only for themselves: the service gets
+      // the socket identity, never the payload's driverId.
+      const me = requireDriver(socket, cb, driverId);
+      if (!me) return;
 
-      if (!mongoose.Types.ObjectId.isValid(tripId)) {
-        const err = 'Invalid tripId format';
-        cb?.({ success: false, err });
-        logger.error(err);
-        return;
-      }
-
-      const rider = await UserModel.findOne({ userID: riderId });
-      if (!rider) {
-        const err = 'Rider not found';
-        cb?.({ success: false, err });
-        logger.error(err);
-        return;
-      }
-
-      const driver = await Driver.findOne({ driverId });
-      if (!driver) {
-        const err = 'Driver not found';
-        cb?.({ success: false, err });
-        logger.error(err);
-        return;
-      }
-
-      const trip = await Trip.findById(tripId);
-      if (!trip) {
-        const err = 'Trip not found';
-        cb?.({ success: false, err, trip });
-        logger.error(err);
-        return;
-      }
-      if (trip.riderId !== riderId) {
-        const err = 'Rider does not match this trip';
-        cb?.({ success: false, err, error: err });
-        return;
-      }
-      // A trip parked as 'scheduled' does not occupy the driver now, so
-      // accepting it is allowed even while the driver is on another trip.
-      const nextStatus = statusOnAccept(trip);
-      if (nextStatus === 'accepted') {
-        const notAllow = await Trip.findOne({
-          driverId: driverId,
-          status: { $in: ACTIVE_TRIP_STATUSES },
-          _id: { $ne: tripId },
+      const o = await acceptance.acceptTrip({ tripId, captainId: me, riderId, amount, offerVersion, idempotencyKey, channel: 'socket' });
+      if (o.success) socket.join(tripRoom(tripId)); // ensure driver joins
+      if (o.created) {
+        // Notify once, only for a new assignment (not for retries)
+        io.to(tripRoom(tripId)).emit('trip:accepted', {
+          tripId,
+          driverId: me,
+          riderId: o.trip.riderId,
+          status: o.trip.status,
+          agreedFare: o.trip.fare,
         });
-        if (notAllow) {
-          cb?.({
-            success: false,
-            error: `هذا السائق غير متاح حاليا`,
-            trip,
-          });
-          return;
-        }
       }
-      // A driver can't hold two scheduled trips at (about) the same time
-      if (trip.isScheduled && (await findScheduleConflict(driverId, trip))) {
-        cb?.({ success: false, error: SCHEDULE_CONFLICT_ERROR, trip });
-        return;
-      }
-      if (!['requested', 'negotiating'].includes(trip.status)) {
-        const err = 'Trip cannot be accepted in current status';
-        cb?.({
-          success: false,
-          err,
-          trip,
-        });
-        logger.error(err);
-        return;
-      }
-      const updatedTrip = await Trip.findOneAndUpdate(
-        {
-          _id: tripId,
-          status: { $in: ['requested', 'negotiating'] },
-          driverId: null,
-        },
-        {
-          $set: {
-            driverId,
-            status: nextStatus,
-            fare: amount,
-            acceptedAt: new Date(),
-          },
-        },
-        { new: true },
-      );
-      if (!updatedTrip) {
-        cb?.({
-          success: false,
-          trip,
-          error: 'Trip already taken or not acceptable',
-        });
-        return;
-      }
-      // const maxNegotiations = trip.maxNegotiations || 3;
-      // if (trip.negotiationCount > maxNegotiations) {
-      //   cb?.({
-      //     success: false,
-      //     error: 'Negotiation exceeded maximum limit. Trip must be re-created.',
-      //   });
-      //   return;
-      // }
-      // driver.runningTrip = trip.id;
-      // rider.runningTrip = trip.id;
-      // await driver.save();
-      // await rider.save();
-      const roomName = tripRoom(tripId);
-      socket.join(roomName); // ensure driver joins
-
-      io.to(roomName).emit('trip:accepted', {
-        tripId,
-        driverId,
-        riderId,
-        status: updatedTrip.status,
-        agreedFare: updatedTrip.fare,
-      });
-      console.error('trip:accepted', {
-        tripId,
-        driverId,
-        riderId,
-        status: updatedTrip.status,
-        agreedFare: updatedTrip.fare,
-      });
-      cb?.({ success: true, trip: updatedTrip });
+      cb?.(toAck(o));
     } catch (err) {
       console.error('Error in trip:accept', err);
       cb?.({ success: false, error: 'Internal server error' });
@@ -720,21 +545,25 @@ export default (io: Server, socket: Socket) => {
         lng,
         updatedAt: new Date(),
       };
-      trip.status = 'running';
-      trip.lastDriverLocation = location;
-      trip.allLocations.push(location);
+      // Conditional transition: a trip cancelled meanwhile cannot be restarted
+      const started = await Trip.findOneAndUpdate(
+        { _id: tripId, driverId, status: { $in: ['accepted', 'driver_on_the_way', 'driver_arrived'] } },
+        { $set: { status: 'running', lastDriverLocation: location }, $push: { allLocations: location } },
+        { new: true },
+      );
+      if (!started) return failStart('Trip cannot be started in current status', trip, true);
       driver.runningTrip = trip.id;
       rider.runningTrip = trip.id;
       await driver.save();
       await rider.save();
-      await trip.save();
+      refreshCaptainAvailability(driverId);
 
       socket.join(roomName); // ensure driver is in the trip room
       io.to(roomName).emit('trip:started', {
-        trip,
+        trip: started,
       });
 
-      cb?.({ success: true, trip });
+      cb?.({ success: true, trip: started });
     } catch (err) {
       console.error('Error in trip:start', err);
       cb?.({ success: false, error: 'Internal server error' });
@@ -805,8 +634,10 @@ export default (io: Server, socket: Socket) => {
         { userID: riderId, runningTrip: tripId },
         { $set: { runningTrip: null } },
       );
+      refreshCaptainAvailability(cancelledTrip.driverId);
       const roomName = tripRoom(tripId);
-      io.to(DRIVERS_ONLINE_ROOM).emit('trip:cancelled', {
+      // legacy: all online captains; H3 waves: only the captains offered it
+      await dispatcher.notifyCancelled(tripId, {
         tripId,
         driverId: cancelledTrip.driverId,
         riderId,
@@ -876,19 +707,31 @@ export default (io: Server, socket: Socket) => {
         if (DRIVER_ONLY_STATUSES.includes(status) && !isDriver)
           return notAllowed(cb, 'Only the assigned driver can set this status');
 
-        const trip = await Trip.findByIdAndUpdate(
-          tripId,
-          { $set: { status } },
-          { new: true },
-        );
+        let trip;
+        try {
+          // A cancelled or completed trip is never reopened
+          trip = await Trip.findOneAndUpdate(
+            { _id: tripId, status: { $nin: ['cancelled', 'completed'] } },
+            { $set: { status } },
+            { new: true },
+          );
+        } catch (e: any) {
+          if (e?.code === 11000) {
+            cb?.({ success: false, error: 'هذا السائق غير متاح حاليا', code: 'CAPTAIN_BUSY' });
+            return;
+          }
+          throw e;
+        }
 
         if (!trip) {
-          cb?.({ success: false, error: 'Trip not found' });
+          cb?.({ success: false, error: 'Trip is already cancelled or completed', code: 'INVALID_STATE' });
           return;
         }
+        refreshCaptainAvailability(trip.driverId);
 
         const roomName = tripRoom(tripId);
         io.to(roomName).emit('trip:update', { tripId, status });
+        if (status === 'cancelled') void dispatcher.onTripClosed(tripId);
 
         cb?.({ success: true, trip });
       } catch (err) {
@@ -990,6 +833,7 @@ export default (io: Server, socket: Socket) => {
       driver.runningTrip = null;
       await rider.save();
       await driver.save();
+      refreshCaptainAvailability(driver.driverId);
       const roomName = tripRoom(tripId);
       io.to(roomName).emit('trip:completed', {
         success: true,
@@ -1585,9 +1429,13 @@ export default (io: Server, socket: Socket) => {
           // later trip.save() fail validation, e.g. in trip:start.)
           let updated;
           if (!driverId) {
+            // The rider's new price becomes the current rider offer (new version)
             updated = await Trip.findOneAndUpdate(
-              { _id: tripId, status: { $in: ['requested', 'negotiating'] } },
-              { $set: { fare: amount, status: 'negotiating' } },
+              { _id: tripId, status: { $in: ['requested', 'negotiating'] }, driverId: null },
+              {
+                $set: { fare: amount, status: 'negotiating', 'riderOffer.amount': normalizeAmount(amount) ?? amount, 'riderOffer.at': new Date() },
+                $inc: { 'riderOffer.version': 1 },
+              },
               { new: true },
             );
           } else {
@@ -1643,6 +1491,7 @@ export default (io: Server, socket: Socket) => {
             driverId,
             riderId,
             negotiationCount: thread?.count ?? 0, // unchanged
+            offerVersion: updated?.riderOffer?.version,
             maxNegotiations,
             status: updated?.status ?? trip.status,
             // currentFareOffer:
@@ -1758,6 +1607,7 @@ export default (io: Server, socket: Socket) => {
         // }
 
         // ── create offer ──
+        const ttl = Number(process.env.OFFER_TTL_MS || 0);
         const offer = await OfferModel.create({
           tripId,
           riderId,
@@ -1765,12 +1615,15 @@ export default (io: Server, socket: Socket) => {
           amount,
           role,
           status: 'negotiating',
+          expiresAt: ttl > 0 ? new Date(Date.now() + ttl) : undefined,
         });
 
         // keep trip status in sync
-        await Trip.findByIdAndUpdate(tripId, {
-          $set: { status: 'negotiating', fare: amount },
-        });
+        // Only while still open: a late offer must not reopen an accepted trip
+        await Trip.updateOne(
+          { _id: tripId, status: { $in: ['requested', 'negotiating'] }, driverId: null },
+          { $set: { status: 'negotiating', fare: amount } },
+        );
 
         const payload = {
           success: true,
@@ -1895,151 +1748,25 @@ export default (io: Server, socket: Socket) => {
 
         const me = requireIdentity(socket, cb, userId);
         if (!me) return;
-        if (!mongoose.Types.ObjectId.isValid(offerId)) {
-          cb?.({ success: false, error: 'Invalid offerId format' });
-          return;
-        }
 
-        const offer = await OfferModel.findById(offerId);
-        if (!offer) {
-          cb?.({ success: false, error: 'Offer not found' });
-          return;
-        }
-
-        if (offer.status !== 'negotiating') {
-          cb?.({
-            success: false,
-            error: `Cannot accept an offer with status "${offer.status}"`,
-          });
-          return;
-        }
-
-        // The *counter-party* accepts:
-        //   driver offer → rider accepts  (userId === riderId)
-        //   rider  offer → driver accepts (userId === driverId)
-        const isCounterParty =
-          (offer.role === 'driver' && offer.riderId === me) ||
-          (offer.role === 'rider' && offer.driverId === me);
-        if (!isCounterParty)
-          return notAllowed(cb, 'Not authorized to accept this offer');
-        const trip = await Trip.findById(offer.tripId);
-
-        if (!trip) {
-          cb?.({ success: false, error: 'Trip not found', trip });
-          return;
-        }
-        // Scheduled trips far in the future don't make the driver busy now
-        const nextStatus = statusOnAccept(trip);
-        if (nextStatus === 'accepted') {
-          const notAllow = await Trip.findOne({
+        // The counter-party confirms the offer; one transaction claims the
+        // trip and marks the offer accepted (AcceptanceService.acceptOffer).
+        const o = await acceptance.acceptOffer({ offerId, actorId: me });
+        if (o.created) {
+          const offer = o.offer;
+          io.to(tripRoom(String(offer.tripId))).emit('offer:update', {
+            success: true,
+            offerId: offer._id,
+            tripId: offer.tripId,
+            riderId: offer.riderId,
             driverId: offer.driverId,
-            status: { $in: ACTIVE_TRIP_STATUSES },
-            _id: { $ne: trip._id },
+            amount: offer.amount,
+            role: offer.role,
+            status: offer.status,
+            trip: o.trip,
           });
-          if (notAllow) {
-            cb?.({
-              success: false,
-              error: `هذا السائق غير متاح حاليا`,
-              offer,
-            });
-            return;
-          }
         }
-        // A driver can't hold two scheduled trips at (about) the same time
-        if (
-          trip.isScheduled &&
-          offer.driverId &&
-          (await findScheduleConflict(offer.driverId, trip))
-        ) {
-          cb?.({ success: false, error: SCHEDULE_CONFLICT_ERROR, offer });
-          return;
-        }
-        if (trip.status == 'cancelled') {
-          cb?.({
-            success: false,
-            error: 'هذه الرحله تم الغائها من قبل العميل',
-            trip,
-          });
-          return;
-        }
-
-        // ── update trip: stamp accepted fare + driverId ──
-        // const updatedTrip = await Trip.findByIdAndUpdate(
-        //   offer.tripId,
-        //   {
-        //     $set: {
-        //       fare: offer.amount,
-        //       driverId: offer.driverId,
-        //       status: 'accepted',
-        //     },
-        //   },
-        //   { new: true },
-        // );
-        const updatedTrip = await Trip.findOneAndUpdate(
-          {
-            _id: trip._id,
-            status: { $in: ['requested', 'negotiating'] },
-            driverId: null,
-          },
-          {
-            $set: {
-              driverId: offer.driverId,
-              status: nextStatus,
-              fare: offer.amount,
-              acceptedAt: new Date(),
-            },
-          },
-          { new: true },
-        );
-        if (!updatedTrip) {
-          cb?.({
-            success: false,
-            trip,
-            error: 'Trip already taken or not acceptable',
-          });
-          return;
-        }
-
-        const acceptedOffer = await OfferModel.findOneAndUpdate(
-          { _id: offer._id, status: 'negotiating' },
-          { $set: { status: 'accepted' } },
-          { new: true },
-        );
-        if (!acceptedOffer) {
-          await Trip.findOneAndUpdate(
-            {
-              _id: updatedTrip._id,
-              driverId: offer.driverId,
-              status: updatedTrip.status,
-            },
-            {
-              $set: { driverId: null, status: trip.status, fare: trip.fare },
-              $unset: { acceptedAt: 1 },
-            },
-          );
-          cb?.({
-            success: false,
-            trip,
-            error: 'Offer is no longer available',
-          });
-          return;
-        }
-
-        const roomName = tripRoom(offer.tripId);
-        const payload = {
-          success: true,
-          offerId: offer._id,
-          tripId: offer.tripId,
-          riderId: offer.riderId,
-          driverId: offer.driverId,
-          amount: offer.amount,
-          role: offer.role,
-          status: acceptedOffer.status,
-          trip: updatedTrip,
-        };
-
-        io.to(roomName).emit('offer:update', payload);
-        cb?.({ success: true, offer: acceptedOffer, trip: updatedTrip });
+        cb?.(o.success ? { success: true, offer: o.offer, trip: o.trip, result: o.result, idempotent: !o.created } : toAck(o));
       } catch (err) {
         console.error('Error in offer:accept', err);
         cb?.({ success: false, error: 'Error in offer:accept' });

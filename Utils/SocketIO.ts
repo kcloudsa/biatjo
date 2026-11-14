@@ -12,6 +12,10 @@ import {
 } from '../src/SocketEvent/scheduledTrips';
 import userIdentifyEvents from '../src/SocketEvent/UserIdentify';
 import { createLocationRuntime } from '../src/location/runtime';
+import { createDispatcher, redeliverOffers, registerDispatchEvents } from '../src/dispatch/runtime';
+import { AcceptanceService } from '../src/acceptance/AcceptanceService';
+import { CaptainAvailability, setCaptainAvailability } from '../src/acceptance/availability';
+import { RedisLocationStore } from '../src/location/store/RedisLocationStore';
 import { hardenSocket, socketAuthMiddleware } from '../src/SocketEvent/socketAuth';
 import {
   trackJoin,
@@ -40,7 +44,36 @@ export const setupSocket = (httpServer: HttpServer, app: Express) => {
   // Captain location service: Redis when REDIS_URL is set, else process memory.
   const location = createLocationRuntime({ io });
   app.set('location', location);
+
+  // Order distribution (DISPATCH_STRATEGY=legacy|h3), see docs/dispatch-event-contracts.md
+  const dispatcher = createDispatcher({ io, location });
+  app.set('dispatch', dispatcher);
+
+  // One acceptance service for socket and HTTP (docs/atomic-trip-acceptance.md).
+  // Redis availability is derived from MongoDB after commits and reconciled.
+  const availability = new CaptainAvailability(
+    location.store,
+    location.store instanceof RedisLocationStore ? location.store.client : null,
+    `${location.config.keyPrefix}avail:`,
+  );
+  setCaptainAvailability(availability);
+  const acceptance = new AcceptanceService({
+    availability,
+    onAccepted: [(trip, captainId) => dispatcher.onTripAssigned(String(trip._id), captainId)],
+  });
+  app.set('acceptance', acceptance);
+  const reconcileMs = Number(process.env.AVAILABILITY_RECONCILE_MS || 30_000);
+  const reconcileTimer =
+    reconcileMs > 0
+      ? setInterval(() => {
+          availability.reconcile().catch(() => undefined);
+        }, reconcileMs)
+      : null;
+  reconcileTimer?.unref();
   httpServer.on('close', () => {
+    dispatcher.stop();
+    if (reconcileTimer) clearInterval(reconcileTimer);
+    setCaptainAvailability(null);
     location.close().catch((err) => console.error('Error closing location runtime', err));
   });
 
@@ -59,6 +92,8 @@ export const setupSocket = (httpServer: HttpServer, app: Express) => {
       syncUserTrips(socket, socket.data.userId).catch((err) =>
         console.error('Error syncing user trips', err),
       );
+      // Captains get their still-open trip offers again after a reconnect
+      redeliverOffers(socket, dispatcher);
     }
     //    const userId = socket.handshake.auth?.userId as string | undefined;
     // if (userId) {
@@ -85,7 +120,7 @@ export const setupSocket = (httpServer: HttpServer, app: Express) => {
     //     });
     //   }
     // }
-    userIdentifyEvents(socket);
+    userIdentifyEvents(socket, (s) => redeliverOffers(s, dispatcher));
     // Debug broadcast to every client: disabled in production
     if (process.env.NODE_ENV !== 'production') {
       socket.on('listen:test', (data) => {
@@ -101,7 +136,8 @@ export const setupSocket = (httpServer: HttpServer, app: Express) => {
     joinEvents(io, socket);
     driverEvents(io, socket, location);
     riderEvents(io, socket);
-    tripEvents(io, socket);
+    tripEvents(io, socket, dispatcher, acceptance);
+    registerDispatchEvents(socket, dispatcher);
     // Socket.IO has already removed the socket from its rooms when
     // 'disconnect' fires, so the tracked trip rooms are captured just before.
     socket.on('disconnecting', () => {

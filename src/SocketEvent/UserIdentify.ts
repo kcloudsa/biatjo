@@ -21,7 +21,7 @@ type IdentifyAck = (res: { success: boolean; error?: string; code?: string; reas
  *     (SOCKET_ALLOW_LEGACY_IDENTIFY=true and NODE_ENV !== 'production')
  * `role: 'driver'` joins the dispatch room and requires a driver account.
  */
-export default (socket: Socket) => {
+export default (socket: Socket, onIdentified?: (socket: Socket) => void) => {
   socket.on('user:identify', async (data: { userId?: string; role?: 'driver' | 'rider'; token?: string } = {}, cb?: IdentifyAck) => {
     try {
       const { userId, token } = data || {};
@@ -89,6 +89,7 @@ export default (socket: Socket) => {
       // Rejoin trip rooms and send the current state of scheduled/active
       // trips, so a status change made while offline is not missed.
       await syncUserTrips(socket, socket.data.userId);
+      onIdentified?.(socket);
     } catch (e) {
       logger.error('Error in user:identify', e as any);
       cb?.({ success: false, error: 'Internal server error' });

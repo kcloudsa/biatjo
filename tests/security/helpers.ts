@@ -69,8 +69,17 @@ export const seed = async () => {
 };
 
 const at = { lat: 32.88, lng: 13.19 };
-export const makeTrip = (over: Record<string, unknown> = {}) =>
-  Trip.create({ riderId: 'rider1', pickup: at, dropoff: { lat: 32.9, lng: 13.2 }, status: 'requested', fare: 0, ...over });
+const ACTIVE = ['accepted', 'driver_on_the_way', 'driver_arrived', 'running'];
+/**
+ * Creates a trip. A driver may hold only one active trip
+ * (one_active_trip_per_driver), so an earlier active trip of the same driver
+ * is completed first.
+ */
+export const makeTrip = async (over: Record<string, unknown> = {}) => {
+  if (over.driverId && ACTIVE.includes(String(over.status)))
+    await Trip.updateMany({ driverId: over.driverId, status: { $in: ACTIVE } }, { $set: { status: 'completed' } });
+  return Trip.create({ riderId: 'rider1', pickup: at, dropoff: { lat: 32.9, lng: 13.2 }, status: 'requested', fare: 0, ...over });
+};
 
 export interface TestServer {
   app: express.Express;
