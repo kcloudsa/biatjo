@@ -6,11 +6,10 @@ import UserModel from '../models/userModel';
 import { tripRoom } from '../SocketEvent/Rooms';
 import { TripStatus } from '../interfaces/ITrip';
 import { CarKindEnum } from '../interfaces/ICar';
-import { DriverLocationPayload } from './Driver';
 import { logger } from '../../Utils/Logger';
 import { validateBase } from '../validation/offer/index';
 import OfferModel from '../models/offerModel';
-import { notAllowed, requireIdentity } from './socketAuth';
+import { notAllowed, requireDriver, requireIdentity } from './socketAuth';
 import { DRIVERS_ONLINE_ROOM } from './UserIdentify';
 
 import {
@@ -21,8 +20,12 @@ import {
   statusOnAccept,
 } from './scheduledTrips';
 
-/** Statuses only the assigned driver may set through trip:update. */
-const DRIVER_ONLY_STATUSES = [
+/**
+ * Statuses only the assigned driver may set through trip:update.
+ * 'accepted' is captain-only too: a rider must not mark a trip accepted.
+ */
+export const DRIVER_ONLY_STATUSES = [
+  'accepted',
   'driver_on_the_way',
   'driver_arrived',
   'running',
@@ -524,8 +527,8 @@ export default (io: Server, socket: Socket) => {
         cb?.({ success: false, err, error: err });
         return;
       }
-      // Only the driver can accept for themselves
-      if (!requireIdentity(socket, cb, driverId)) return;
+      // Only a captain can accept, and only for themselves
+      if (!requireDriver(socket, cb, driverId)) return;
 
       if (!mongoose.Types.ObjectId.isValid(tripId)) {
         const err = 'Invalid tripId format';
@@ -1656,119 +1659,7 @@ export default (io: Server, socket: Socket) => {
       }
     },
   );
-  socket.on('trip:location', async (data: DriverLocationPayload, cb?: any) => {
-    try {
-      const { driverId, tripId, lat, lng } = data;
-
-      if (
-        !driverId ||
-        !tripId ||
-        typeof lat !== 'number' ||
-        typeof lng !== 'number'
-      ) {
-        const err = 'driverId, tripId, lat (number), lng (number) are required';
-        logger.error(err);
-        cb?.({ success: false, error: err });
-        io.to(`trip:${tripId}`).emit('trip:location:update', {
-          success: false,
-          err,
-          updatedAt: new Date(),
-        });
-        return;
-      }
-
-      if (!mongoose.Types.ObjectId.isValid(tripId)) {
-        cb?.({ success: false, error: 'Invalid tripId format' });
-        return;
-      }
-      if (!requireIdentity(socket, cb, driverId)) return;
-
-      const driver = await Driver.findOne({ driverId });
-      if (!driver) {
-        const err = 'Driver not found';
-        logger.error(err);
-        cb?.({ success: false, error: err });
-        io.to(`trip:${tripId}`).emit('trip:location:update', {
-          success: false,
-          err,
-          updatedAt: new Date(),
-        });
-        return;
-      }
-
-      if (!driver?.online) {
-        const err = 'Driver not online';
-        logger.error(err);
-        cb?.({ success: false, error: err });
-        io.to(`trip:${tripId}`).emit('trip:location:update', {
-          success: false,
-          err,
-          updatedAt: new Date(),
-        });
-        return;
-      }
-      await Driver.findOneAndUpdate(
-        { driverId },
-        {
-          $set: {
-            lastLocation: { lat, lng, updatedAt: new Date() },
-            location: { type: 'Point', coordinates: [lng, lat] },
-            online: true,
-            lastOnlineAt: new Date(),
-          },
-        },
-        { new: true },
-      );
-      const location = {
-        lat,
-        lng,
-        updatedAt: new Date(),
-      };
-      // optionally attach last driver location to trip
-      // Only the trip's assigned driver, and only while the trip is active.
-      // (findByIdAndUpdate ignored the driverId condition.)
-      const trip = await Trip.findOneAndUpdate(
-        { _id: tripId, driverId, status: { $in: ACTIVE_TRIP_STATUSES } },
-        {
-          $set: {
-            lastDriverLocation: location,
-          },
-          $push: {
-            allLocations: location,
-          },
-        },
-        {
-          new: true,
-        },
-      );
-      if (!trip) {
-        const err = 'Trip not found, not assigned to this driver, or not active';
-        logger.error(err);
-        io.to(`trip:${tripId}`).emit('trip:location:update', {
-          success: false,
-          err,
-          updatedAt: new Date(),
-        });
-        cb?.({ success: false, error: err });
-        return;
-      }
-      logger.info(
-        `SOCKET trip location: ${driverId}, trip=${tripId}, ${lat}, ${lng}`,
-      );
-
-      io.to(`trip:${tripId}`).emit('trip:location:update', {
-        trip,
-        lat,
-        lng,
-        updatedAt: new Date(),
-      });
-
-      cb?.({ success: true, driver });
-    } catch (err) {
-      logger.error('Error in socket driver:location', err as any);
-      cb?.({ success: false, error: 'Internal server error' });
-    }
-  });
+  // trip:location is handled by the location service (src/location/socketHandlers.ts).
   socket.on(
     'offer:send',
     async (

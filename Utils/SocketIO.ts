@@ -11,7 +11,8 @@ import {
   syncUserTrips,
 } from '../src/SocketEvent/scheduledTrips';
 import userIdentifyEvents from '../src/SocketEvent/UserIdentify';
-import { socketAuthMiddleware } from '../src/SocketEvent/socketAuth';
+import { createLocationRuntime } from '../src/location/runtime';
+import { hardenSocket, socketAuthMiddleware } from '../src/SocketEvent/socketAuth';
 import {
   trackJoin,
   trackLeave,
@@ -36,6 +37,13 @@ export const setupSocket = (httpServer: HttpServer, app: Express) => {
   // Make io available everywhere via req.app.get('io')
   app.set('io', io);
 
+  // Captain location service: Redis when REDIS_URL is set, else process memory.
+  const location = createLocationRuntime({ io });
+  app.set('location', location);
+  httpServer.on('close', () => {
+    location.close().catch((err) => console.error('Error closing location runtime', err));
+  });
+
   // Moves 'scheduled' trips to 'accepted' 10 minutes before tripTime
   startScheduledTripPromoter(io);
 
@@ -43,6 +51,8 @@ export const setupSocket = (httpServer: HttpServer, app: Express) => {
   io.use(socketAuthMiddleware);
   io.on('connection', (socket) => {
     console.log('⚡ User connected:', socket.id);
+    // Token expiry, periodic re-validation, identify timeout
+    hardenSocket(socket);
     // Token-authenticated: rejoin trip rooms and send current trip state
     // (anything missed while offline). Legacy clients sync on user:identify.
     if (socket.data.userId) {
@@ -89,15 +99,18 @@ export const setupSocket = (httpServer: HttpServer, app: Express) => {
       });
     }
     joinEvents(io, socket);
-    driverEvents(io, socket);
+    driverEvents(io, socket, location);
     riderEvents(io, socket);
     tripEvents(io, socket);
+    // Socket.IO has already removed the socket from its rooms when
+    // 'disconnect' fires, so the tracked trip rooms are captured just before.
+    socket.on('disconnecting', () => {
+      for (const roomName of socket.rooms) {
+        if (roomName.startsWith('trip:')) trackLeave(roomName, socket.id);
+      }
+    });
     socket.on('disconnect', () => {
       console.log('❌ User disconnected:', socket.id);
-      //      for (const roomName of socket.rooms) {
-      //     if (roomName.startsWith('trip:')) trackLeave(roomName, socket.id);
-      //   }
-      // });
     });
   });
   return io;

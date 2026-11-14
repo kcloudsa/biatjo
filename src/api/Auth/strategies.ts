@@ -20,6 +20,7 @@ import {
 
 export { EMAIL_NOT_VERIFIED };
 import { Request } from 'express';
+import { checkUserAccess } from '../../lib/authTokens';
 
 let googleStrategyRegistered = false;
 
@@ -145,8 +146,9 @@ export const registerJwtStrategy = (passport: PassportStatic) => {
       async (payload: TokenPayload, done) => {
         try {
           const user = await getUserByEmail(payload.email);
-          // Tokens are only valid for users whose email is verified
-          if (user && isEmailVerified(user)) {
+          // Tokens are only valid for active, email-verified users whose id
+          // matches the token and whose tokens were not revoked.
+          if (user && !checkUserAccess(user, payload as any)) {
             return done(null, {
               _id: (user as any)._id,
               id: user.userID,

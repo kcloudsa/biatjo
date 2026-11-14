@@ -1,0 +1,103 @@
+import { randomUUID } from 'crypto';
+import type Redis from 'ioredis';
+import type { Server } from 'socket.io';
+import { loadLocationConfig, type LocationConfig } from './config';
+import { LocationService, type LocationEmitter } from './LocationService';
+import { LocationMetrics } from './metrics';
+import { MongoLocationSink, type LocationSink } from './sink';
+import type { LocationStore, StoreOptions } from './store/LocationStore';
+import { MemoryLocationStore } from './store/MemoryLocationStore';
+import { createLocationRedis, RedisLocationStore } from './store/RedisLocationStore';
+
+export interface LocationRuntime {
+  service: LocationService;
+  store: LocationStore;
+  metrics: LocationMetrics;
+  config: LocationConfig;
+  instanceId: string;
+  close(): Promise<void>;
+}
+
+export interface LocationRuntimeOptions {
+  io?: Server;
+  emitter?: LocationEmitter;
+  env?: NodeJS.ProcessEnv;
+  config?: Partial<LocationConfig>;
+  /** Inject a store (tests). Otherwise: Redis when REDIS_URL is set, else memory. */
+  store?: LocationStore;
+  /** Inject a Redis client (the store then does not own it). */
+  redis?: Redis;
+  sink?: LocationSink;
+  instanceId?: string;
+  /** Start the sweeper / flusher timers (default true). */
+  autoStart?: boolean;
+}
+
+export const storeOptionsFrom = (c: LocationConfig): StoreOptions => ({
+  h3Resolution: c.h3Resolution,
+  maxSpeedMps: c.maxSpeedMps,
+  gpsJitterM: c.gpsJitterM,
+  maxConsecutiveRejects: c.maxConsecutiveRejects,
+  sessionTtlMs: c.sessionTtlMs,
+  staleAfterMs: c.staleAfterMs,
+  offlineAfterMs: c.offlineAfterMs,
+  offlineRetentionMs: c.offlineRetentionMs,
+});
+
+export const ioEmitter = (io: Server): LocationEmitter => ({
+  toRoom: (room, event, payload) => {
+    io.to(room).emit(event, payload);
+  },
+  toAll: (event, payload) => {
+    io.emit(event, payload);
+  },
+});
+
+let current: LocationRuntime | null = null;
+
+/** The runtime created by setupSocket (used by the metrics route). */
+export const getLocationRuntime = () => current;
+
+export const createLocationRuntime = (opts: LocationRuntimeOptions = {}): LocationRuntime => {
+  const env = opts.env ?? process.env;
+  const config = loadLocationConfig(env, opts.config);
+  const metrics = new LocationMetrics();
+  const instanceId = opts.instanceId ?? randomUUID().slice(0, 8);
+
+  let store = opts.store;
+  if (!store) {
+    const redisUrl = env.REDIS_URL;
+    if (opts.redis) store = new RedisLocationStore(opts.redis, storeOptionsFrom(config), config.keyPrefix, false);
+    else if (redisUrl) {
+      const client = createLocationRedis(redisUrl, config.redisCommandTimeoutMs);
+      client.on('error', () => metrics.inc('redisClientErrors'));
+      store = new RedisLocationStore(client, storeOptionsFrom(config), config.keyPrefix, true);
+    } else store = new MemoryLocationStore(storeOptionsFrom(config));
+  }
+
+  const emitter =
+    opts.emitter ?? (opts.io ? ioEmitter(opts.io) : { toRoom: () => undefined, toAll: () => undefined });
+  const service = new LocationService({
+    store,
+    sink: opts.sink ?? new MongoLocationSink(),
+    config,
+    metrics,
+    emitter,
+  });
+  if (opts.autoStart !== false) service.start();
+
+  const runtime: LocationRuntime = {
+    service,
+    store,
+    metrics,
+    config,
+    instanceId,
+    close: async () => {
+      await service.stop();
+      await store!.close();
+      if (current === runtime) current = null;
+    },
+  };
+  current = runtime;
+  return runtime;
+};

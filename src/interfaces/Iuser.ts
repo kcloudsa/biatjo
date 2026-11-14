@@ -66,4 +66,6 @@ export default interface Iuser extends Document {
   createdAt: Date | null;
   licenseID?: Types.ObjectId[];
   runningTrip?: Types.ObjectId | null;
+  /** Access tokens issued before this time are rejected. */
+  tokensRevokedAt?: Date | null;
 }

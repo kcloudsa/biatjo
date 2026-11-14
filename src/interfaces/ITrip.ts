@@ -53,4 +53,5 @@ export interface ITrip extends Document {
   updatedAt: Date;
   completedAt?: Date;
   lastDriverLocation?: ILocation;
+  fareOverride?: { amount: number; previousFare?: number; by: string; reason: string; at: Date };
 }

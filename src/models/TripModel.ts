@@ -91,6 +91,20 @@ const TripSchema = new Schema<ITrip>(
     completedAt: { type: Date },
 
     lastDriverLocation: { type: LocationSchema },
+    // Set when an admin completes a trip with a fare other than the agreed one.
+    fareOverride: {
+      type: new Schema(
+        {
+          amount: { type: Number, required: true },
+          previousFare: { type: Number },
+          by: { type: String, required: true },
+          reason: { type: String, required: true },
+          at: { type: Date, default: Date.now },
+        },
+        { _id: false },
+      ),
+      default: undefined,
+    },
   },
   {
     timestamps: true, // adds createdAt & updatedAt

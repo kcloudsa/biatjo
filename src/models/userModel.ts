@@ -99,6 +99,8 @@ const userSchema = new Schema<Iuser>(
       ref: 'Trip',
       default: null,
     },
+    // Access tokens issued before this time are rejected (HTTP and Socket.IO).
+    tokensRevokedAt: { type: Date, default: null },
   },
   {
     timestamps: true, // Adds createdAt and updatedAt fields automatically

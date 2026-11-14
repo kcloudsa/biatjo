@@ -15,6 +15,7 @@ import session from 'express-session';
 import MongoStore from 'connect-mongo';
 import passport from 'passport';
 import actionsRouter from '../Routes/actions';
+import locationMetricsRouter from './location/metricsRoute';
 import DriversRouter from './api/Drivers';
 import swaggerUi from 'swagger-ui-express';
 import swaggerDocument from './config/swagger';
@@ -524,6 +525,7 @@ app.get('/sitemap.xml', async (req, res) => {
 // API routes
 app.use('/auth', AuthAPI);
 app.use('/api/auth', AuthAPI);
+app.use('/api/location', locationMetricsRouter);
 app.use('/api', api);
 app.use('/api', actionsRouter);
 app.use('/api', DriversRouter);

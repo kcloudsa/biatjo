@@ -13,6 +13,7 @@ import mongoose from 'mongoose';
 import { io as ioClient, Socket as ClientSocket } from 'socket.io-client';
 import { Server } from 'socket.io';
 import { setupSocket } from '../../Utils/SocketIO';
+import { generateAccessToken } from '../../Utils/tokenUtils';
 import { Trip } from '../../src/models/TripModel';
 import { Driver } from '../../src/models/DriverModel';
 import UserModel from '../../src/models/userModel';
@@ -78,7 +79,10 @@ describe('scheduled trips over sockets', () => {
 
   const connect = (userId: string, role: 'rider' | 'driver') =>
     new Promise<TestSocket>((resolve, reject) => {
-      const s = ioClient(url, { transports: ['websocket'], forceNew: true }) as TestSocket;
+      // Sockets authenticate with an access token; user:identify then only
+      // confirms the role (legacy userId-only identify is disabled).
+      const token = generateAccessToken({ id: userId, email: `${userId}@test.local`, name: userId, role: role === 'driver' ? 'driver' : 'user' });
+      const s = ioClient(url, { transports: ['websocket'], forceNew: true, auth: { token } }) as TestSocket;
       sockets.push(s);
       s.events = [];
       s.onAny((ev, p) => s.events.push({ ev, p }));

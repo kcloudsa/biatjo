@@ -2,7 +2,6 @@
 import { Router, Request, Response } from 'express';
 import { Server as SocketIOServer } from 'socket.io';
 import mongoose from 'mongoose';
-import passport from 'passport';
 
 import { Trip } from '../src/models/TripModel';
 import { Driver } from '../src/models/DriverModel';
@@ -12,11 +11,22 @@ import { TripStatus } from '../src/interfaces/ITrip';
 import { CarKindEnum } from '../src/interfaces/ICar';
 
 import { routeErrorHandler } from '../src/middlewares/routeSetup';
-import { optionalAuthenticateJWT } from '../src/services/historyServices';
+import {
+  currentUser,
+  isAdmin,
+  readGuard,
+  requireAdmin,
+  requireAuth,
+  requireRole,
+  requireSelf,
+} from '../src/middlewares/tripAuth';
 
 // IMPORTANT: align with socket code
-import { tripRoom } from '../src/SocketEvent/Rooms';
+import { tripRoom, userRoom } from '../src/SocketEvent/Rooms';
+import { DRIVERS_ONLINE_ROOM } from '../src/SocketEvent/UserIdentify';
+import { DRIVER_ONLY_STATUSES } from '../src/SocketEvent/Trip';
 import {
+  ACTIVE_TRIP_STATUSES,
   findScheduleConflict,
   normalizeTripTime,
   SCHEDULE_CONFLICT_ERROR,
@@ -24,6 +34,9 @@ import {
 } from '../src/SocketEvent/scheduledTrips';
 
 const router = Router();
+
+/** Same message as the socket handler ("this driver is not available now"). */
+const DRIVER_BUSY_ERROR = 'هذا السائق غير متاح حاليا';
 
 const getIO = (req: Request): SocketIOServer => {
   return req.app.get('io') as SocketIOServer;
@@ -36,7 +49,9 @@ const getIO = (req: Request): SocketIOServer => {
  */
 router.post(
   '/drivers/online',
-  optionalAuthenticateJWT(passport),
+  requireAuth,
+  requireRole('driver'),
+  requireSelf('driverId', 'body'),
   async (req: Request, res: Response) => {
     try {
       const { driverId, lat, lng } = req.body;
@@ -105,7 +120,9 @@ router.post(
  */
 router.post(
   '/drivers/location',
-  optionalAuthenticateJWT(passport),
+  requireAuth,
+  requireRole('driver'),
+  requireSelf('driverId', 'body'),
   async (req: Request, res: Response) => {
     try {
       const { driverId, tripId, lat, lng } = req.body;
@@ -139,14 +156,15 @@ router.post(
             lastOnlineAt: new Date(),
           },
         },
-        { upsert: true },
       );
 
-      // Optional trip attachment skipped as before
-      await Trip.findByIdAndUpdate(tripId, { $set: {} }).catch(() => {});
-
-      const roomName = tripRoom(tripId);
-      io.to(roomName).emit('driver:location:update', { driverId, lat, lng });
+      // Only the trip's assigned driver may publish into its room
+      const ownsTrip =
+        mongoose.Types.ObjectId.isValid(tripId) &&
+        !!(await Trip.exists({ _id: tripId, driverId, status: { $in: ACTIVE_TRIP_STATUSES } }));
+      if (ownsTrip) {
+        io.to(tripRoom(tripId)).emit('driver:location:update', { driverId, lat, lng });
+      }
 
       return res.json({ success: true });
     } catch (err) {
@@ -174,7 +192,8 @@ router.post(
  */
 router.post(
   '/riders/request-trip',
-  optionalAuthenticateJWT(passport),
+  requireAuth,
+  requireSelf('riderId', 'body'),
   async (req: Request, res: Response) => {
     try {
       const {
@@ -251,8 +270,8 @@ router.post(
 
       const tripId = (trip._id as mongoose.Types.ObjectId).toString();
 
-      // Mirror socket: io.emit('trip:new', ...)
-      io.emit('trip:new', {
+      // Same audience as the socket handler: online drivers only
+      io.to(DRIVERS_ONLINE_ROOM).emit('trip:new', {
         tripId,
         riderId,
         pickup,
@@ -316,8 +335,8 @@ router.post(
         })),
       };
 
-      // Mirror socket: io.emit('rider:request_trip', payload)
-      io.emit('rider:request_trip', payload);
+      // Requesting rider + online drivers (was every connected client)
+      io.to([DRIVERS_ONLINE_ROOM, userRoom(riderId)]).emit('rider:request_trip', payload);
 
       return res.json({ success: true, trip, ...payload });
     } catch (err) {
@@ -334,7 +353,9 @@ router.post(
  */
 router.post(
   '/trips/accept',
-  optionalAuthenticateJWT(passport),
+  requireAuth,
+  requireRole('driver'),
+  requireSelf('driverId', 'body'),
   async (req: Request, res: Response) => {
     try {
       const { tripId, driverId, riderId, amount } = req.body;
@@ -358,21 +379,43 @@ router.post(
       const trip = await Trip.findById(tripId);
       if (!trip) return res.status(404).json({ error: 'Trip not found' });
 
+      if (trip.riderId !== riderId) {
+        return res.status(400).json({ error: 'Rider does not match this trip' });
+      }
+      if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) {
+        return res.status(400).json({ error: 'amount must be a positive number' });
+      }
+
       if (!['requested', 'negotiating'].includes(trip.status)) {
         return res.status(400).json({
           error: 'Trip cannot be accepted in current status',
         });
       }
 
+      const nextStatus = statusOnAccept(trip);
+      if (nextStatus === 'accepted') {
+        const busy = await Trip.exists({
+          driverId,
+          status: { $in: ACTIVE_TRIP_STATUSES },
+          _id: { $ne: tripId },
+        });
+        if (busy) return res.status(409).json({ error: DRIVER_BUSY_ERROR });
+      }
+
       if (trip.isScheduled && (await findScheduleConflict(driverId, trip))) {
         return res.status(409).json({ error: SCHEDULE_CONFLICT_ERROR });
       }
 
-      trip.driverId = driverId;
-      trip.status = statusOnAccept(trip);
-      if (trip.fare !== amount) trip.fare = amount;
-
-      await trip.save();
+      // Same conditional claim as the socket handler: only an open,
+      // unassigned trip can be taken (no overwriting another captain).
+      const updatedTrip = await Trip.findOneAndUpdate(
+        { _id: tripId, status: { $in: ['requested', 'negotiating'] }, driverId: null },
+        { $set: { driverId, status: nextStatus, fare: amount } },
+        { new: true },
+      );
+      if (!updatedTrip) {
+        return res.status(409).json({ error: 'Trip already taken or not acceptable' });
+      }
 
       const io = getIO(req);
       const roomName = tripRoom(tripId);
@@ -381,11 +424,11 @@ router.post(
         tripId,
         driverId,
         riderId,
-        status: trip.status,
-        agreedFare: trip.fare,
+        status: updatedTrip.status,
+        agreedFare: updatedTrip.fare,
       });
 
-      return res.json({ success: true, trip });
+      return res.json({ success: true, trip: updatedTrip });
     } catch (err) {
       console.error('Error in /trips/accept', err);
       return res.status(500).json({ error: 'Internal server error' });
@@ -400,7 +443,7 @@ router.post(
  */
 router.post(
   '/trips/update',
-  optionalAuthenticateJWT(passport),
+  requireAuth,
   async (req: Request, res: Response) => {
     try {
       const { tripId, status } = req.body as {
@@ -427,6 +470,21 @@ router.post(
       if (!allowedStatuses.includes(status)) {
         return res.status(400).json({ error: 'Invalid status' });
       }
+      if (!mongoose.Types.ObjectId.isValid(tripId)) {
+        return res.status(400).json({ error: 'Invalid tripId format' });
+      }
+
+      const me = currentUser(req)!;
+      const existing = await Trip.findById(tripId, { riderId: 1, driverId: 1 }).lean();
+      if (!existing) return res.status(404).json({ error: 'Trip not found' });
+      const isDriver = !!existing.driverId && existing.driverId === me.id;
+      const isRider = existing.riderId === me.id;
+      if (!isDriver && !isRider && !isAdmin(me)) {
+        return res.status(403).json({ error: 'Not allowed for this trip', code: 'NOT_ALLOWED' });
+      }
+      if (DRIVER_ONLY_STATUSES.includes(status) && !isDriver && !isAdmin(me)) {
+        return res.status(403).json({ error: 'Only the assigned driver can set this status', code: 'NOT_ALLOWED' });
+      }
 
       const trip = await Trip.findByIdAndUpdate(
         { _id: tripId },
@@ -450,7 +508,7 @@ router.post(
 );
 router.get(
   '/trips/all',
-  optionalAuthenticateJWT(passport),
+  readGuard(requireRole('driver')),
   async (req: Request, res: Response) => {
     try {
       const trips = await Trip.find({
@@ -470,7 +528,7 @@ router.get(
 );
 router.get(
   '/alltrips',
-  optionalAuthenticateJWT(passport),
+  readGuard(requireAdmin),
   async (req: Request, res: Response) => {
     try {
       const page = Math.max(parseInt(req.query.page as string) || 1, 1);
@@ -534,7 +592,7 @@ router.get(
 );
 router.get(
   '/alltripstoday',
-  optionalAuthenticateJWT(passport),
+  readGuard(requireAdmin),
   async (req: Request, res: Response) => {
     try {
       const startOfToday = new Date();
@@ -576,7 +634,8 @@ router.get(
 );
 router.delete(
   '/trips/delete/:id',
-  optionalAuthenticateJWT(passport),
+  requireAuth,
+  requireAdmin,
   async (req: Request, res: Response) => {
     try {
       // fix id
@@ -616,35 +675,87 @@ router.delete(
  */
 router.post(
   '/trips/complete',
-  optionalAuthenticateJWT(passport),
+  requireAuth,
   async (req: Request, res: Response) => {
     try {
-      const { tripId, fare } = req.body;
+      const { tripId, fare, fareOverrideReason } = req.body || {};
 
-      if (!tripId || typeof fare !== 'number') {
-        return res
-          .status(400)
-          .json({ error: 'tripId and fare (number) are required' });
+      if (!tripId) {
+        return res.status(400).json({ error: 'tripId is required' });
+      }
+      if (!mongoose.Types.ObjectId.isValid(tripId)) {
+        return res.status(400).json({ error: 'Invalid tripId format' });
+      }
+      if (fare !== undefined && (typeof fare !== 'number' || !Number.isFinite(fare) || fare < 0)) {
+        return res.status(400).json({ error: 'fare must be a non-negative number' });
       }
 
-      const trip = await Trip.findByIdAndUpdate(
-        { _id: tripId },
-        {
-          $set: {
-            status: 'completed',
-            fare,
-            completedAt: new Date(),
-          },
-        },
-        { new: true },
-      );
+      const me = currentUser(req)!;
+      const admin = isAdmin(me);
+      const existing = await Trip.findById(tripId).lean();
+      if (!existing) return res.status(404).json({ error: 'Trip not found' });
 
-      if (!trip) return res.status(404).json({ error: 'Trip not found' });
+      // Only the assigned captain completes the trip (admins may too)
+      if (!admin && (!existing.driverId || existing.driverId !== me.id)) {
+        return res
+          .status(403)
+          .json({ error: 'Only the assigned driver can complete this trip', code: 'NOT_ALLOWED' });
+      }
+
+      // Authoritative fare = the fare agreed at acceptance (trip.fare).
+      // A captain may echo it (legacy clients send it) but not change it.
+      // An admin may override it with a reason, recorded on the trip.
+      const agreedFare = typeof existing.fare === 'number' ? existing.fare : undefined;
+      const differs = (a: number, b: number) => Math.abs(a - b) > 0.005;
+      const set: Record<string, unknown> = { status: 'completed', completedAt: new Date() };
+      if (admin && typeof fare === 'number' && (agreedFare === undefined || differs(fare, agreedFare))) {
+        if (typeof fareOverrideReason !== 'string' || !fareOverrideReason.trim()) {
+          return res.status(400).json({
+            error: 'fareOverrideReason is required to change the agreed fare',
+            code: 'FARE_OVERRIDE_REASON_REQUIRED',
+          });
+        }
+        set.fare = fare;
+        set.fareOverride = {
+          amount: fare,
+          previousFare: agreedFare,
+          by: me.id,
+          reason: fareOverrideReason.trim(),
+          at: new Date(),
+        };
+      } else {
+        if (agreedFare === undefined || agreedFare <= 0) {
+          return res.status(409).json({
+            error: 'Trip has no agreed fare; an admin must complete it with a fare override',
+            code: 'FARE_UNAVAILABLE',
+          });
+        }
+        if (typeof fare === 'number' && differs(fare, agreedFare)) {
+          return res
+            .status(409)
+            .json({ error: 'fare does not match the agreed fare', code: 'FARE_MISMATCH', agreedFare });
+        }
+      }
+
+      const filter: Record<string, unknown> = {
+        _id: tripId,
+        status: { $in: ['running', 'driver_arrived', 'driver_on_the_way'] },
+      };
+      if (!admin) filter.driverId = me.id;
+      const trip = await Trip.findOneAndUpdate(filter, { $set: set }, { new: true });
+      if (!trip) {
+        return res
+          .status(409)
+          .json({ error: 'Trip cannot be completed in its current status', status: existing.status });
+      }
+
+      await UserModel.updateOne({ userID: trip.riderId, runningTrip: trip._id }, { $set: { runningTrip: null } });
+      if (trip.driverId) {
+        await Driver.updateOne({ driverId: trip.driverId, runningTrip: trip._id }, { $set: { runningTrip: null } });
+      }
 
       const io = getIO(req);
-      const roomName = tripRoom(tripId);
-
-      io.to(roomName).emit('trip:completed', { tripId, fare });
+      io.to(tripRoom(tripId)).emit('trip:completed', { tripId, fare: trip.fare });
 
       return res.json({ success: true, trip });
     } catch (err) {
@@ -661,7 +772,8 @@ router.post(
  */
 router.post(
   '/trips/negotiate',
-  optionalAuthenticateJWT(passport),
+  requireAuth,
+  requireSelf('userId', 'body'),
   async (req: Request, res: Response) => {
     try {
       const { tripId, from, amount, userId } = req.body as {
@@ -744,6 +856,10 @@ router.post(
       // DRIVER: increment count
       // ==========================
       if (from === 'driver') {
+        const me = currentUser(req)!;
+        if (me.role !== 'driver') {
+          return res.status(403).json({ error: 'User is not a driver', code: 'NOT_ALLOWED' });
+        }
         const driver = await Driver.findOne({ driverId: userId });
         if (!driver) {
           io.to(roomName).emit('trip:negotiation:update', {
@@ -956,7 +1072,7 @@ router.post(
  */
 router.get(
   '/trips/scheduled',
-  optionalAuthenticateJWT(passport),
+  readGuard(requireAdmin),
   async (req: Request, res: Response) => {
     try {
       // Extract pagination parameters from query
@@ -1014,7 +1130,7 @@ router.get(
 router.get(
   // '/trips/rider/:riderId',
   '/trips/rider/nopage/:riderId',
-  optionalAuthenticateJWT(passport),
+  readGuard(requireSelf('riderId', 'params', true)),
   async (req: Request, res: Response) => {
     try {
       const { riderId } = req.params;
@@ -1061,7 +1177,7 @@ router.get(
 );
 router.get(
   '/trips/rider/:riderId',
-  optionalAuthenticateJWT(passport),
+  readGuard(requireSelf('riderId', 'params', true)),
   async (req: Request, res: Response) => {
     try {
       const { riderId } = req.params;
@@ -1123,7 +1239,7 @@ router.get(
  */
 router.get(
   '/trips/driver/:driverId',
-  optionalAuthenticateJWT(passport),
+  readGuard(requireSelf('driverId', 'params', true)),
   async (req: Request, res: Response) => {
     try {
       const { driverId } = req.params;
@@ -1181,7 +1297,7 @@ router.get(
 );
 router.get(
   '/trips/driver/nopage/:driverId',
-  optionalAuthenticateJWT(passport),
+  readGuard(requireSelf('driverId', 'params', true)),
   async (req: Request, res: Response) => {
     try {
       const { driverId } = req.params;
@@ -1228,7 +1344,8 @@ router.get(
 );
 router.delete(
   '/user/:userID',
-  optionalAuthenticateJWT(passport),
+  requireAuth,
+  requireSelf('userID', 'params', true),
   async (req: Request, res: Response) => {
     try {
       const { userID } = req.params;

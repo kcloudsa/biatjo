@@ -11,6 +11,7 @@ import {
   allDriversOnOff,
 } from '../../services/driversServices';
 import { uploadImage } from '../../middlewares/upload';
+import { readGuard, requireAdmin, requireAuth } from '../../middlewares/tripAuth';
 import { allDrivers, AllNearstDriver } from '../../services/driversServices';
 
 const router = express.Router();
@@ -20,12 +21,12 @@ const router = express.Router();
 // Authenticated routes
 router.get(
   '/online',
-  // authenticateJWT(passport),
+  readGuard(),
   allDrivers,
 ); // Consider restricting to admin on service side if needed
 router.get(
   '/onlineoffline',
-  // authenticateJWT(passport),
+  readGuard(requireAdmin),
   allDriversOnOff,
 ); // Consider restricting to admin on service side if needed
 /*
@@ -53,19 +54,20 @@ router.get(
 );
 router.post(
   '/userstatus/:id',
-  // authenticateJWT(passport),
+  requireAuth,
+  requireAdmin,
   //   enforceUserOwnership('user'),
   updateUserActive,
 );
 router.get(
   '/drivers',
-  // authenticateJWT(passport),
+  readGuard(requireAdmin),
   // enforceUserOwnership('user'),
   getAlldrivers,
 );
 router.get(
   '/allusers',
-  // authenticateJWT(passport),
+  readGuard(requireAdmin),
   // enforceUserOwnership('user'),
   getAllUsers,
 );

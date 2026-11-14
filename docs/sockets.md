@@ -19,7 +19,7 @@ Every action runs as one user, the socket's identity. A socket gets its identity
    ```
 
    An invalid or expired token, an unverified email, or a disabled account refuses the connection. The client receives a `connect_error` whose `data.code` is `UNAUTHORIZED`, `EMAIL_NOT_VERIFIED` or `NOT_ALLOWED`.
-2. **`user:identify` (legacy).** Allowed only while `SOCKET_REQUIRE_AUTH` is not `true`. The user must exist, be active, and have a verified email. `role: "driver"` requires a driver account.
+2. **`user:identify { token, userId?, role? }`.** The identity is taken from `token`, verified like a handshake token. The legacy form without `token` is refused (it works only outside production with `SOCKET_ALLOW_LEGACY_IDENTIFY=true`). `role: "driver"` requires a driver account. Full contract: [socket-authentication-contract.md](socket-authentication-contract.md).
 
 Rules applied to every action:
 
@@ -27,7 +27,7 @@ Rules applied to every action:
 - Ids in the payload (`userId`, `riderId`, `driverId`) must equal the socket's user, otherwise `code: "NOT_ALLOWED"`.
 - A socket keeps one identity. To switch user, disconnect and connect again.
 
-Set `SOCKET_REQUIRE_AUTH=true` on the server once all apps send the token. Without it, anyone who knows a user id can still identify as that user with `user:identify`.
+Set `SOCKET_REQUIRE_AUTH=true` on the server once all apps send the token in the handshake; until then, sockets without a token must identify with a token within 30 s or are disconnected. Expired tokens, disabled accounts and revoked tokens are refused during the connection too (`auth:error`, then disconnect).
 
 ## Who may do what
 

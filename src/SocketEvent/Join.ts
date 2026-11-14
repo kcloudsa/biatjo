@@ -171,6 +171,12 @@ export default (io: Server, socket: Socket) => {
         }
 
         if (role === 'driver') {
+          if (socket.data.accountRole !== 'driver') {
+            const payload = { success: false, error: 'User is not a driver', code: 'NOT_ALLOWED' };
+            cb?.(payload);
+            socket.emit('trip:join:status', payload);
+            return;
+          }
           const driver = await Driver.findOne({ driverId: userId }).lean();
           if (!driver) {
             const payload = {
@@ -191,10 +197,16 @@ export default (io: Server, socket: Socket) => {
             return;
           }
 
-          if (trip.driverId && trip.driverId !== userId) {
+          // Assigned trips: only their driver. Unassigned trips: only while
+          // open for offers (not cancelled/completed ones).
+          if (
+            (trip.driverId && trip.driverId !== userId) ||
+            (!trip.driverId && !['requested', 'negotiating'].includes(trip.status))
+          ) {
             const payload = {
               success: false,
               error: 'Not authorized for this trip.',
+              code: 'NOT_ALLOWED',
             };
             cb?.(payload);
             socket.emit('trip:join:status', payload);
