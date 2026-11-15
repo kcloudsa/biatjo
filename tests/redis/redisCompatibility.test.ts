@@ -54,6 +54,7 @@ const expirePrefix = async (client: Redis, prefix: string) => {
 describe('Redis connection safety', () => {
   it('accepts local redis:// and rediss:// URLs, and rejects remote plaintext without echoing credentials', () => {
     expect(validateRedisUrl('redis://localhost:6379/0')).toBe('redis://localhost:6379/0');
+    expect(validateRedisUrl("'redis://127.0.0.1:6379/15';")).toBe('redis://127.0.0.1:6379/15');
     expect(validateRedisUrl('rediss://user:secret@redis.example.invalid:6379/0')).toContain('rediss://');
     expect(() => validateRedisUrl('redis://user:secret@redis.example.invalid:6379/0')).toThrow(
       'Remote Redis connections must use rediss://',
