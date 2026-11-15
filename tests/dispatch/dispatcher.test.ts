@@ -14,6 +14,7 @@ import { storeOptionsFrom } from '../../src/location/runtime';
 import { MemoryLocationStore } from '../../src/location/store/MemoryLocationStore';
 import type { NearbyCaptain } from '../../src/location/types';
 import { FakeSink, makeFix, offset, rng, sleep, testConfig } from '../location/helpers';
+import { Driver } from '../../src/models/DriverModel';
 
 const PICKUP: [number, number] = [31.95, 35.91];
 
@@ -294,6 +295,19 @@ describe('H3 dispatch: waves and lifecycle', () => {
 });
 
 describe('H3 dispatch: concurrency and failure modes', () => {
+  it('bounds legacy no-driver geo searches instead of issuing 100 sequential radius queries', async () => {
+    const ctx = setup({ strategy: 'legacy' });
+    const find = jest.spyOn(Driver, 'find').mockResolvedValue([] as never);
+    try {
+      await ctx.dispatcher.onTripRequested(trip());
+      expect(find).toHaveBeenCalledTimes(8);
+      expect(ctx.dispatcher.metrics.counters.legacyMongoQueries).toBe(8);
+    } finally {
+      find.mockRestore();
+      ctx.dispatcher.stop();
+    }
+  });
+
   it('concurrent orders never give a captain more than maxOffersPerCaptain open offers', async () => {
     const ctx = setup({ offerTimeoutMs: 10_000, batchSize: 3 });
     await spread(ctx.place, 30, 2000, 9);

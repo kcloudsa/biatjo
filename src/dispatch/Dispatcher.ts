@@ -240,7 +240,7 @@ export class Dispatcher {
 
   // ------------------------------------------------------------------ legacy
 
-  /** Today's behaviour (moved from the socket and HTTP handlers, unchanged). */
+  /** Legacy broadcast behavior with bounded geometric search-radius expansion. */
   private async distributeLegacy(trip: DispatchTrip) {
     this.metrics.counters.legacyRequests++;
     const driversOnline = this.emitter.localRoomSize(DRIVERS_ONLINE_ROOM);
@@ -248,8 +248,7 @@ export class Dispatcher {
 
     const pickupPoint = { type: 'Point', coordinates: [trip.pickup.lng, trip.pickup.lat] };
     const maxRadiusKm = 50;
-    const stepKm = 0.5;
-    let radiusKm = stepKm;
+    let radiusKm = 0.5;
     let nearbyDrivers: any[] = [];
     while (radiusKm <= maxRadiusKm && nearbyDrivers.length === 0) {
       this.metrics.counters.legacyMongoQueries++;
@@ -257,7 +256,10 @@ export class Dispatcher {
         online: true,
         location: { $near: { $geometry: pickupPoint, $maxDistance: radiusKm * 1000 } },
       });
-      if (nearbyDrivers.length === 0) radiusKm += stepKm;
+      if (nearbyDrivers.length === 0) {
+        if (radiusKm === maxRadiusKm) break;
+        radiusKm = Math.min(radiusKm * 2, maxRadiusKm);
+      }
     }
     const payload = this.riderPayload(
       trip,

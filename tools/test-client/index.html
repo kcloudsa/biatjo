@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Byatjo backend test client</title>
+  <link rel="stylesheet" href="/style.css" />
+  <script src="/config.js"></script>
+</head>
+<body>
+  <header>
+    <h1>Byatjo backend test client</h1>
+    <label>Backend URL <input id="apiUrl" size="32" /></label>
+    <button id="loadIo">Load Socket.IO client</button>
+    <span id="ioStatus" class="muted">not loaded</span>
+  </header>
+
+  <main id="sessions"></main>
+
+  <section class="panel">
+    <h2>HTTP actions</h2>
+    <div class="row">
+      <label>As <select id="httpAs"></select></label>
+      <label>Route <select id="httpRoute"></select></label>
+      <button id="httpSend">Send</button>
+    </div>
+    <div class="row">
+      <input id="httpMethod" size="7" />
+      <input id="httpPath" size="48" />
+    </div>
+    <textarea id="httpBody" rows="7" spellcheck="false"></textarea>
+    <pre id="httpOut" class="log"></pre>
+  </section>
+
+  <template id="sessionTpl">
+    <section class="panel session">
+      <h2><span class="title"></span> <span class="badge">disconnected</span></h2>
+      <div class="row">
+        <input class="email" placeholder="email" size="22" />
+        <input class="password" type="password" placeholder="password" size="12" />
+        <button class="login">Log in</button>
+      </div>
+      <div class="row">
+        <input class="token" placeholder="…or paste an access token" />
+      </div>
+      <div class="row small"><span class="me muted">no identity</span></div>
+      <div class="row">
+        <button class="connect">Connect</button>
+        <button class="disconnect">Disconnect</button>
+        <label><input type="checkbox" class="handshake" checked /> token in handshake</label>
+      </div>
+      <div class="row">
+        <select class="event"></select>
+        <button class="emit">Emit</button>
+        <label class="small">tripId <input class="tripId" size="26" /></label>
+      </div>
+      <textarea class="payload" rows="7" spellcheck="false"></textarea>
+      <div class="row small">
+        <button class="clear">Clear log</button>
+        <label><input type="checkbox" class="hideLoc" checked /> hide location echoes</label>
+      </div>
+      <pre class="log"></pre>
+    </section>
+  </template>
+
+  <script src="/client.js"></script>
+</body>
+</html>

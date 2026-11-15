@@ -15,7 +15,9 @@
     "test:ci": "jest --ci --runInBand",
     "test:redis-compat": "jest --runInBand tests/redis/redisCompatibility.test.ts",
     "h3-index:migrate": "ts-node src/location/h3IndexMigrationCli.ts",
-    "start": "cross-env NODE_ENV=production npm run build && node dist/api/index.js"
+    "start": "cross-env NODE_ENV=production npm run build && node dist/api/index.js",
+    "test-client": "node tools/test-client/server.js",
+    "test-client:scenario": "node tools/test-client/scenario.js"
   },
   "pre-commit": [
     "ts.check",
