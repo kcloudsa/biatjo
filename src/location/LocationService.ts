@@ -473,6 +473,10 @@ export class LocationService {
       h3Resolution: this.cfg.h3Resolution,
       staleAfterMs: this.cfg.staleAfterMs,
       now: this.now(),
+      coarseResolution: this.cfg.searchCoarseResolution,
+      fineCellBudget: this.cfg.searchFineCellBudget,
+      maxCells: this.cfg.searchMaxCells,
+      timeoutMs: this.cfg.searchTimeoutMs,
     });
     this.metrics.inc('searches');
     this.metrics.searchLatencyMs.record(Number(process.hrtime.bigint() - t0) / 1e6);

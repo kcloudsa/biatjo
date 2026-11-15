@@ -24,6 +24,7 @@ import Redis from 'ioredis';
 import mongoose from 'mongoose';
 import { io as ioClient, type Socket } from 'socket.io-client';
 import jwt from 'jsonwebtoken';
+import { assertDisposableMongo, assertDisposableRedis } from '../../tests/support/safety';
 
 const env = process.env;
 const CAPTAINS = Number(env.CAPTAINS || 2000);
@@ -34,6 +35,9 @@ const WARMUP_S = Number(env.WARMUP_S || 10);
 const ROOT = path.resolve(env.ROOT || path.join(__dirname, '..', '..'));
 const DB_URI = env.BENCH_DB_URI || 'mongodb://127.0.0.1:27017/byatjo_bench_location';
 const REDIS_URL = env.BENCH_REDIS_URL || 'redis://127.0.0.1:6379/13';
+// Drops / flushes below: refuse anything but a local disposable target.
+assertDisposableMongo(DB_URI);
+assertDisposableRedis(REDIS_URL);
 const SECRET = env.ACCESS_TOKEN_SECRET || 'access-secret';
 const CENTER: [number, number] = [31.95, 35.91];
 const ACK_TIMEOUT_MS = 5000;

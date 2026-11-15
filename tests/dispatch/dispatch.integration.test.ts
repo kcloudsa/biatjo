@@ -19,6 +19,8 @@ import UserModel from '../../src/models/userModel';
 import { setupSocket } from '../../Utils/SocketIO';
 import { deleteByPrefix, offset, TEST_REDIS_URL, tryRedis, uniquePrefix } from '../location/helpers';
 import { call, connect, sleep, token, type TestSocket } from '../security/helpers';
+import { itInfra, requireOrSkip } from '../support/infra';
+import { dropTestDatabase } from '../support/safety';
 
 const DB_URI = process.env.TEST_DB_URI || `mongodb://127.0.0.1:27017/byatjo_jest_dispatch_${process.pid}`;
 const P: [number, number] = [32.88, 13.19];
@@ -56,9 +58,8 @@ beforeAll(async () => {
   try {
     await mongoose.connect(DB_URI, { serverSelectionTimeoutMS: 2000 });
     db = true;
-  } catch {
-    // eslint-disable-next-line no-console
-    console.warn(`MongoDB not reachable at ${DB_URI}; dispatch integration tests skipped`);
+  } catch (e) {
+    requireOrSkip('mongo', `${DB_URI}: ${(e as Error).message}`);
     return;
   }
   const r = await tryRedis();
@@ -77,7 +78,7 @@ beforeAll(async () => {
     DISPATCH_INITIAL_RADIUS_M: '2000',
     DISPATCH_MAX_RADIUS_M: '20000',
   });
-  await mongoose.connection.dropDatabase();
+  await dropTestDatabase(mongoose.connection);
   await Promise.all([Trip.init(), Driver.init(), UserModel.init()]);
   const user = (userID: string, role: string) => ({
     userID,
@@ -95,7 +96,7 @@ afterAll(async () => {
     if (savedEnv[k] === undefined) delete process.env[k];
     else process.env[k] = savedEnv[k];
   }
-  if (db) await mongoose.connection.dropDatabase();
+  if (db) await dropTestDatabase(mongoose.connection);
   await mongoose.disconnect();
   if (redisPrefix) {
     const r = await tryRedis();
@@ -106,15 +107,7 @@ afterAll(async () => {
   }
 });
 
-const itDb = (name: string, fn: () => Promise<void>, timeout = 20_000) =>
-  it(
-    name,
-    async () => {
-      if (!db) return;
-      await fn();
-    },
-    timeout,
-  );
+const itDb = (name: string, fn: () => Promise<void>, timeout = 20_000) => itInfra(['mongo', 'redis'], name, fn, timeout);
 
 describe('DISPATCH_STRATEGY=h3 over Socket.IO', () => {
   let srv: Srv;

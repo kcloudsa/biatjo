@@ -25,6 +25,8 @@ import {
   type TestServer,
   type TestSocket,
 } from './helpers';
+import { itInfra } from '../support/infra';
+import { dropTestDatabase } from '../support/safety';
 
 let db = false;
 let srv: TestServer;
@@ -56,19 +58,11 @@ afterEach(async () => {
 });
 afterAll(async () => {
   if (srv) await srv.close();
-  if (db) await mongoose.connection.dropDatabase();
+  if (db) await dropTestDatabase(mongoose.connection);
   await mongoose.disconnect();
 });
 
-const t = (name: string, fn: () => Promise<void>, timeout?: number) =>
-  it(
-    name,
-    async () => {
-      if (!db) return;
-      await fn();
-    },
-    timeout,
-  );
+const t = (name: string, fn: () => Promise<void>, timeout?: number) => itInfra(['mongo'], name, fn, timeout);
 
 describe('handshake authentication', () => {
   t('valid captain token: identity bound, captain actions allowed', async () => {

@@ -2,6 +2,7 @@ import type { Server, Socket } from 'socket.io';
 import type { LocationRuntime } from '../location/runtime';
 import { RedisLocationStore } from '../location/store/RedisLocationStore';
 import { requireDriver } from '../SocketEvent/socketAuth';
+import { safeRedisError } from '../location/redisUrl';
 import { loadDispatchConfig, type DispatchConfig } from './config';
 import { DispatchMetrics, Dispatcher, type DispatchEmitter } from './Dispatcher';
 import { MongoDispatchEligibility, type DispatchEligibility } from './eligibility';
@@ -70,7 +71,7 @@ export const registerDispatchEvents = (socket: Socket, dispatcher: Dispatcher) =
       const ok = await dispatcher.decline(data.tripId, me);
       cb?.(ok ? { success: true } : { success: false, error: 'No open offer for this trip', code: 'NO_OFFER' });
     } catch (err) {
-      console.error('Error in trip:decline', err);
+      console.error('Error in trip:decline', safeRedisError(err));
       cb?.({ success: false, error: 'Internal server error' });
     }
   });
@@ -81,5 +82,5 @@ export const redeliverOffers = (socket: Socket, dispatcher: Dispatcher) => {
   if (socket.data.accountRole !== 'driver' || !socket.data.userId) return;
   dispatcher
     .onCaptainConnected(socket.data.userId, (event, payload) => socket.emit(event, payload))
-    .catch((err) => console.error('Error redelivering offers', err));
+    .catch((err) => console.error('Error redelivering offers', safeRedisError(err)));
 };

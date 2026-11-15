@@ -22,8 +22,8 @@ export interface DispatchEligibility {
   tripOpen(tripId: string): Promise<boolean>;
   /** Open trips among `tripIds` with the fields needed to re-send offers. */
   openTrips(tripIds: string[]): Promise<any[]>;
-  /** Fallback search when the Redis location index is unavailable. */
-  nearbyFromSnapshots(lat: number, lng: number, radiusM: number, limit: number, maxAgeMs: number): Promise<NearbyCaptain[]>;
+  /** Fallback search when the Redis location index is unavailable or its search was cut short. */
+  nearbyFromSnapshots(lat: number, lng: number, radiusM: number, limit: number, maxAgeMs: number, exclude?: string[]): Promise<NearbyCaptain[]>;
 }
 
 export const OPEN_STATUSES = ['requested', 'negotiating'];
@@ -63,7 +63,7 @@ export class MongoDispatchEligibility implements DispatchEligibility {
     ).lean();
   }
 
-  async nearbyFromSnapshots(lat: number, lng: number, radiusM: number, limit: number, maxAgeMs: number) {
+  async nearbyFromSnapshots(lat: number, lng: number, radiusM: number, limit: number, maxAgeMs: number, exclude: string[] = []) {
     this.queries++;
     const docs = await Driver.aggregate([
       {
@@ -73,7 +73,11 @@ export class MongoDispatchEligibility implements DispatchEligibility {
           spherical: true,
           maxDistance: radiusM,
           distanceField: 'distanceM',
-          query: { online: true, 'lastLocation.updatedAt': { $gte: new Date(Date.now() - maxAgeMs) } },
+          query: {
+            online: true,
+            'lastLocation.updatedAt': { $gte: new Date(Date.now() - maxAgeMs) },
+            ...(exclude.length ? { driverId: { $nin: exclude } } : {}),
+          },
         },
       },
       { $limit: limit },

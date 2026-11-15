@@ -1,3 +1,4 @@
+import { cellToParent } from 'h3-js';
 import { decideUpdate } from '../ordering';
 import type {
   AvailabilityState,
@@ -15,6 +16,8 @@ interface Rec {
   lat?: number;
   lng?: number;
   cell?: string;
+  /** Coarse parent cell (when the coarse index is enabled). */
+  pcell?: string;
   ts?: number;
   seq: number | null;
   sessionId?: string;
@@ -36,27 +39,34 @@ export class MemoryLocationStore implements LocationStore {
   readonly kind = 'memory' as const;
   private readonly recs = new Map<string, Rec>();
   private readonly cells = new Map<string, Set<string>>();
+  private readonly coarse = new Map<string, Set<string>>();
   private readonly sessions = new Map<string, Map<string, number>>();
 
   constructor(private readonly opts: StoreOptions) {}
 
   /** Sizes of the internal structures (used by memory-growth tests). */
   stats() {
-    return { records: this.recs.size, cells: this.cells.size, sessions: this.sessions.size };
+    return { records: this.recs.size, cells: this.cells.size, coarseCells: this.coarse.size, sessions: this.sessions.size };
   }
 
-  private addToCell(cell: string, id: string) {
-    let set = this.cells.get(cell);
-    if (!set) this.cells.set(cell, (set = new Set()));
+  private addToCell(cell: string, id: string, index = this.cells) {
+    let set = index.get(cell);
+    if (!set) index.set(cell, (set = new Set()));
     set.add(id);
   }
 
-  private removeFromCell(cell: string | undefined, id: string) {
+  private removeFromCell(cell: string | undefined, id: string, index = this.cells) {
     if (!cell) return;
-    const set = this.cells.get(cell);
+    const set = index.get(cell);
     if (!set) return;
     set.delete(id);
-    if (set.size === 0) this.cells.delete(cell);
+    if (set.size === 0) index.delete(cell);
+  }
+
+  /** Removes a captain from both indexes. */
+  private unindex(rec: Rec) {
+    this.removeFromCell(rec.cell, rec.captainId);
+    this.removeFromCell(rec.pcell, rec.captainId, this.coarse);
   }
 
   private touchSession(id: string, sid: string, at: number) {
@@ -67,6 +77,11 @@ export class MemoryLocationStore implements LocationStore {
 
   private apply(rec: Rec, fix: LocationFix) {
     if (rec.cell && rec.cell !== fix.cell) this.removeFromCell(rec.cell, rec.captainId);
+    const coarseRes = this.opts.coarseResolution ?? 0;
+    const pcell = coarseRes > 0 ? cellToParent(fix.cell, coarseRes) : undefined;
+    if (rec.pcell && rec.pcell !== pcell) this.removeFromCell(rec.pcell, rec.captainId, this.coarse);
+    rec.pcell = pcell;
+    if (pcell) this.addToCell(pcell, rec.captainId, this.coarse);
     rec.lat = fix.lat;
     rec.lng = fix.lng;
     rec.cell = fix.cell;
@@ -118,7 +133,7 @@ export class MemoryLocationStore implements LocationStore {
       });
       return;
     }
-    this.removeFromCell(rec.cell, captainId);
+    this.unindex(rec);
     rec.duty = 'offline';
     rec.indexed = false;
     rec.expiresAt = Date.now() + this.opts.offlineRetentionMs;
@@ -159,7 +174,7 @@ export class MemoryLocationStore implements LocationStore {
     if (live === 0) {
       const rec = this.recs.get(captainId);
       if (rec && rec.indexed) {
-        this.removeFromCell(rec.cell, captainId);
+        this.unindex(rec);
         rec.indexed = false;
       }
     }
@@ -192,19 +207,28 @@ export class MemoryLocationStore implements LocationStore {
     };
   }
 
-  async readCells(cells: string[], minReceivedAt: number, availableOnly: boolean) {
+  async readCells(
+    cells: string[],
+    minReceivedAt: number,
+    availableOnly: boolean,
+    level: 'fine' | 'coarse' = 'fine',
+    _generation = '',
+    _resolution = this.opts.coarseResolution ?? 0,
+  ) {
     let scanned = 0;
     const candidates: CellCandidate[] = [];
+    const index = level === 'coarse' ? this.coarse : this.cells;
     for (const cell of cells) {
-      const set = this.cells.get(cell);
+      const set = index.get(cell);
       if (!set) continue;
       for (const id of set) {
         scanned++;
         const r = this.recs.get(id);
-        if (!r || r.duty !== 'online' || r.cell !== cell || !r.indexed) {
+        if (!r || r.duty !== 'online' || (level === 'coarse' ? r.pcell : r.cell) !== cell || !r.indexed) {
           set.delete(id); // dangling membership: self-heal
           continue;
         }
+
         if (r.rts < minReceivedAt) continue;
         if (availableOnly && r.availability !== 'available') continue;
         candidates.push({
@@ -215,9 +239,13 @@ export class MemoryLocationStore implements LocationStore {
           lastUpdateAt: r.ts ?? r.rts,
         });
       }
-      if (set.size === 0) this.cells.delete(cell);
+      if (set.size === 0) index.delete(cell);
     }
-    return { scanned, candidates };
+    return { scanned, candidates, calls: 1, safe: true };
+  }
+
+  async getCoarseIndexGeneration(resolution: number): Promise<string | null> {
+    return this.opts.coarseResolution === resolution ? 'memory' : null;
   }
 
   async sweep(now: number): Promise<SweepResult> {
@@ -230,14 +258,14 @@ export class MemoryLocationStore implements LocationStore {
         continue;
       }
       if (r.rts <= offlineBefore) {
-        this.removeFromCell(r.cell, id);
+        this.unindex(r);
         r.duty = 'offline';
         r.indexed = false;
         r.expiresAt = now + this.opts.offlineRetentionMs;
         this.sessions.delete(id);
         result.offlined.push(id);
       } else if (r.rts <= staleBefore && r.indexed) {
-        this.removeFromCell(r.cell, id);
+        this.unindex(r);
         r.indexed = false;
         result.unindexed.push(id);
       }
@@ -254,6 +282,7 @@ export class MemoryLocationStore implements LocationStore {
   async close(): Promise<void> {
     this.recs.clear();
     this.cells.clear();
+    this.coarse.clear();
     this.sessions.clear();
   }
 }

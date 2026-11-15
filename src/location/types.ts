@@ -73,6 +73,8 @@ export interface NearbyQuery {
   availableOnly?: boolean;
   /** Expand from this radius up to radiusM until `limit` captains are found. */
   initialRadiusM?: number;
+  /** Captains to leave out (they do not count towards `limit`). */
+  exclude?: ReadonlySet<string>;
 }
 
 export interface NearbyCaptain {
@@ -93,6 +95,26 @@ export interface NearbyResult {
   cellsQueried: number;
   /** Store members read before distance filtering. */
   candidatesScanned: number;
+  /**
+   * True when every captain within searchedRadiusM was examined AND the search
+   * either reached radiusM or stopped because `limit` captains were found
+   * inside the covered radius. False when a cell or latency budget cut it
+   * short: an empty result then does NOT mean "no captain within radiusM".
+   */
+  complete: boolean;
+  /** Why the search stopped early (only when complete=false). */
+  truncatedReason?: 'cell_budget' | 'time_budget' | 'index_unavailable';
+  /** Cost breakdown of the search. */
+  stats: {
+    fineCells: number;
+    coarseCells: number;
+    /** Redis script calls (≈ network round trips; calls of one step are pipelined). */
+    storeCalls: number;
+    /** Time spent computing H3 covers (CPU), ms. */
+    h3Ms: number;
+    /** Time spent waiting for the store, ms. */
+    storeMs: number;
+  };
 }
 
 export interface SweepResult {

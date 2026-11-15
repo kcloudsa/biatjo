@@ -18,6 +18,8 @@ import {
   wrongSecretToken,
   type TestServer,
 } from './helpers';
+import { itInfra } from '../support/infra';
+import { dropTestDatabase } from '../support/safety';
 
 let db = false;
 let srv: TestServer;
@@ -30,15 +32,11 @@ beforeAll(async () => {
 });
 afterAll(async () => {
   if (srv) await srv.close();
-  if (db) await mongoose.connection.dropDatabase();
+  if (db) await dropTestDatabase(mongoose.connection);
   await mongoose.disconnect();
 });
 
-const t = (name: string, fn: () => Promise<void>) =>
-  it(name, async () => {
-    if (!db) return;
-    await fn();
-  });
+const t = (name: string, fn: () => Promise<void>) => itInfra(['mongo'], name, fn);
 
 const api = () => request(srv.app);
 const accept = (tripId: string, as?: string, driverId = as, amount = 50) => {

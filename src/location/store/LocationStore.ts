@@ -11,6 +11,12 @@ import type {
 /** Settings a store needs; a subset of LocationConfig. */
 export interface StoreOptions {
   h3Resolution: number;
+  /** Coarse parent-cell index resolution (0/undefined = no coarse index). */
+  coarseResolution?: number;
+  /** Writer id participating in the shared dual-write gate. */
+  indexWriterId?: string;
+  /** Cells per script call when reading many cells (calls are pipelined). */
+  cellsPerCall?: number;
   maxSpeedMps: number;
   gpsJitterM: number;
   maxConsecutiveRejects: number;
@@ -53,7 +59,27 @@ export interface LocationStore {
   setAvailability(captainId: string, state: AvailabilityState): Promise<boolean>;
   get(captainId: string): Promise<CaptainLocation | null>;
   /** Reads the members of the given cells, keeping captains seen at/after minReceivedAt. */
-  readCells(cells: string[], minReceivedAt: number, availableOnly: boolean): Promise<{ scanned: number; candidates: CellCandidate[] }>;
+  /**
+   * Reads the members of the given cells of one index ('fine' res-9 cells or
+   * 'coarse' parent cells), keeping captains seen at/after minReceivedAt.
+   * `calls` = store round trips used (pipelined).
+   */
+  readCells(
+    cells: string[],
+    minReceivedAt: number,
+    availableOnly: boolean,
+    level?: 'fine' | 'coarse',
+    generation?: string,
+    resolution?: number,
+  ): Promise<{ scanned: number; candidates: CellCandidate[]; calls?: number; safe?: boolean }>;
+  /** Returns a verified shared coarse generation, or null when coarse search is unsafe. */
+  getCoarseIndexGeneration?(resolution: number): Promise<string | null>;
+  /** Recheck Redis identity after a coarse read without repeating writer-registry validation. */
+  checkCoarseIndexRunIdentity?(generation: string, resolution: number): Promise<boolean>;
+  /** Publish this writer's current compatible generation lease. */
+  heartbeatIndexWriter?(leaseMs: number): Promise<void>;
+  /** Remove this writer's lease on graceful shutdown. */
+  unregisterIndexWriter?(): Promise<void>;
   /** Removes stale captains from the index and sets long-silent captains offline. */
   sweep(now: number): Promise<SweepResult>;
   ping(): Promise<void>;

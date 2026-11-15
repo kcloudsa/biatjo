@@ -33,7 +33,7 @@ export interface LocationRuntimeOptions {
   autoStart?: boolean;
 }
 
-export const storeOptionsFrom = (c: LocationConfig): StoreOptions => ({
+export const storeOptionsFrom = (c: LocationConfig, writerId = c.indexWriterId): StoreOptions => ({
   h3Resolution: c.h3Resolution,
   maxSpeedMps: c.maxSpeedMps,
   gpsJitterM: c.gpsJitterM,
@@ -42,6 +42,9 @@ export const storeOptionsFrom = (c: LocationConfig): StoreOptions => ({
   staleAfterMs: c.staleAfterMs,
   offlineAfterMs: c.offlineAfterMs,
   offlineRetentionMs: c.offlineRetentionMs,
+  coarseResolution: c.indexWriteCoarseResolution,
+  indexWriterId: writerId,
+  cellsPerCall: c.searchCellsPerCall,
 });
 
 export const ioEmitter = (io: Server): LocationEmitter => ({
@@ -63,17 +66,25 @@ export const createLocationRuntime = (opts: LocationRuntimeOptions = {}): Locati
   const config = loadLocationConfig(env, opts.config);
   const metrics = new LocationMetrics();
   const instanceId = opts.instanceId ?? randomUUID().slice(0, 8);
+  const writerId = env.LOCATION_INDEX_WRITER_ID || instanceId;
 
   let store = opts.store;
   if (!store) {
     const redisUrl = env.REDIS_URL;
-    if (opts.redis) store = new RedisLocationStore(opts.redis, storeOptionsFrom(config), config.keyPrefix, false);
+    if (opts.redis) store = new RedisLocationStore(opts.redis, storeOptionsFrom(config, writerId), config.keyPrefix, false);
     else if (redisUrl) {
       const client = createLocationRedis(redisUrl, config.redisCommandTimeoutMs);
       client.on('error', () => metrics.inc('redisClientErrors'));
-      store = new RedisLocationStore(client, storeOptionsFrom(config), config.keyPrefix, true);
+      store = new RedisLocationStore(client, storeOptionsFrom(config, writerId), config.keyPrefix, true);
     } else store = new MemoryLocationStore(storeOptionsFrom(config));
   }
+  const writerStore = store instanceof RedisLocationStore ? store : null;
+  const heartbeat = () => {
+    if (writerStore) void writerStore.heartbeatIndexWriter(10_000).catch(() => metrics.inc('indexWriterHeartbeatErrors'));
+  };
+  heartbeat();
+  const writerTimer = writerStore ? setInterval(heartbeat, 3_000) : undefined;
+  writerTimer?.unref();
 
   const emitter =
     opts.emitter ?? (opts.io ? ioEmitter(opts.io) : { toRoom: () => undefined, toAll: () => undefined });
@@ -94,6 +105,8 @@ export const createLocationRuntime = (opts: LocationRuntimeOptions = {}): Locati
     instanceId,
     close: async () => {
       await service.stop();
+      if (writerTimer) clearInterval(writerTimer);
+      await writerStore?.unregisterIndexWriter();
       await store!.close();
       if (current === runtime) current = null;
     },

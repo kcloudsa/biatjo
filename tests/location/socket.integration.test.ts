@@ -16,6 +16,8 @@ import UserModel from '../../src/models/userModel';
 import { generateAccessToken } from '../../Utils/tokenUtils';
 import type { LocationRuntime } from '../../src/location/runtime';
 import { deleteByPrefix, offset, sleep, TEST_REDIS_URL, tryRedis, uniquePrefix } from './helpers';
+import { itInfra, requireOrSkip } from '../support/infra';
+import { dropTestDatabase } from '../support/safety';
 
 // Per-process database: parallel runs (e.g. an IDE jest --watch) must not drop each other's data.
 const DB_URI = process.env.TEST_DB_URI || `mongodb://127.0.0.1:27017/byatjo_jest_location_${process.pid}`;
@@ -28,9 +30,8 @@ beforeAll(async () => {
   try {
     await mongoose.connect(DB_URI, { serverSelectionTimeoutMS: 2000 });
     dbAvailable = true;
-  } catch {
-    // eslint-disable-next-line no-console
-    console.warn(`MongoDB not reachable at ${DB_URI}; skipping location socket tests`);
+  } catch (e) {
+    requireOrSkip('mongo', `${DB_URI}: ${(e as Error).message}`);
   }
   const r = await tryRedis();
   if (r) {
@@ -42,7 +43,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  if (dbAvailable) await mongoose.connection.dropDatabase();
+  if (dbAvailable) await dropTestDatabase(mongoose.connection);
   await mongoose.disconnect();
   if (redisPrefix) {
     const r = await tryRedis();
@@ -55,15 +56,7 @@ afterAll(async () => {
   }
 });
 
-const itDb = (name: string, fn: () => Promise<void>, timeout?: number) =>
-  it(
-    name,
-    async () => {
-      if (!dbAvailable) return;
-      await fn();
-    },
-    timeout,
-  );
+const itDb = (name: string, fn: () => Promise<void>, timeout?: number) => itInfra(['mongo', 'redis'], name, fn, timeout);
 
 type TestSocket = ClientSocket & { events: { ev: string; p: any }[] };
 
@@ -105,7 +98,7 @@ describe('location over sockets', () => {
 
   beforeAll(async () => {
     if (!dbAvailable) return;
-    await mongoose.connection.dropDatabase();
+    await dropTestDatabase(mongoose.connection);
     await Promise.all([Trip.init(), Driver.init(), UserModel.init()]);
     const user = (userID: string, role: string) => ({
       userID,

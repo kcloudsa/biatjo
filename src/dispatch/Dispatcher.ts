@@ -8,6 +8,7 @@ import { userRoom } from '../SocketEvent/Rooms';
 import { waveRadiusM, type DispatchConfig } from './config';
 import type { DispatchEligibility } from './eligibility';
 import type { DispatchStore } from './store';
+import { safeRedisError } from '../location/redisUrl';
 
 /** Socket.IO fan-out, injected so the dispatcher can be tested without a server. */
 export interface DispatchEmitter {
@@ -51,6 +52,20 @@ export class DispatchMetrics {
     degradedSearch: 0,
     degradedStore: 0,
     overCapacity: 0,
+    /** Index search cut short by a budget (fell back to the MongoDB snapshot search). */
+    incompleteSearch: 0,
+    /** Extra reads because all nearest candidates were filtered out. */
+    saturatedRequeries: 0,
+    /** Waves whose candidate scan budget ran out while still saturated. */
+    candidateScanExhausted: 0,
+    /** Runs ended with trip:search_incomplete instead of trip:no_drivers. */
+    searchIncompleteResults: 0,
+    /** Runs stopped because another worker took the distribution lease. */
+    leaseLost: 0,
+    searchFineCells: 0,
+    searchCoarseCells: 0,
+    /** Location-store script calls made by searches (≈ Redis round trips). */
+    searchStoreCalls: 0,
     /** Socket.IO deliveries (one per receiving socket for broadcasts, per captain room for offers). */
     messages: 0,
     legacyMongoQueries: 0,
@@ -61,13 +76,26 @@ export class DispatchMetrics {
   readonly filterMs = new LatencyReservoir(10_000);
   /** Request → first offers emitted (or no-driver result), ms. */
   readonly dispatchMs = new LatencyReservoir(10_000);
+  /** H3 cover computation inside searches (CPU), ms. */
+  readonly h3Ms = new LatencyReservoir(10_000);
+  /** Waiting for the location store inside searches (Redis network + script), ms. */
+  readonly storeMs = new LatencyReservoir(10_000);
+  /** Atomic offer insert (dispatch store), ms. */
+  readonly offerMs = new LatencyReservoir(10_000);
+  /** Socket.IO emit calls, ms. */
+  readonly emitMs = new LatencyReservoir(10_000);
 
   snapshot() {
+    const p = (r: LatencyReservoir) => r.percentiles([50, 95, 99]);
     return {
       counters: { ...this.counters },
-      searchMs: this.searchMs.percentiles([50, 95, 99]),
-      filterMs: this.filterMs.percentiles([50, 95, 99]),
-      dispatchMs: this.dispatchMs.percentiles([50, 95, 99]),
+      searchMs: p(this.searchMs),
+      filterMs: p(this.filterMs),
+      dispatchMs: p(this.dispatchMs),
+      h3Ms: p(this.h3Ms),
+      storeMs: p(this.storeMs),
+      offerMs: p(this.offerMs),
+      emitMs: p(this.emitMs),
     };
   }
 }
@@ -88,6 +116,8 @@ interface Run {
   timer?: NodeJS.Timeout;
   closed: boolean;
   lastCandidates: NearbyCaptain[];
+  /** The last wave's search was not complete (budget): never claim "no captain". */
+  incomplete: boolean;
 }
 
 const tripNewPayload = (t: DispatchTrip) => ({
@@ -170,7 +200,9 @@ export class Dispatcher {
 
   private send(rooms: string | string[], event: string, payload: unknown, recipients: number) {
     this.metrics.counters.messages += recipients;
+    const t0 = process.hrtime.bigint();
     this.emitter.emit(rooms, event, payload);
+    this.metrics.emitMs.record(ms(t0));
   }
 
   /** Which strategy a new trip uses. */
@@ -248,9 +280,8 @@ export class Dispatcher {
       this.metrics.counters.overCapacity++;
       return this.distributeLegacy(trip);
     }
-    const lockTtl = this.config.offerTimeoutMs * (this.config.maxWaves + 2);
     const owner = `${this.owner}:${randomUUID().slice(0, 8)}`;
-    if (this.runs.has(tripId) || !(await this.store.claim(tripId, owner, lockTtl))) {
+    if (this.runs.has(tripId) || !(await this.store.claim(tripId, owner, this.config.leaseTtlMs))) {
       this.metrics.counters.duplicateSuppressed++;
       return { ...empty, dispatch: { strategy: 'h3', duplicate: true } };
     }
@@ -268,6 +299,7 @@ export class Dispatcher {
       open: new Set(),
       closed: false,
       lastCandidates: [],
+      incomplete: false,
     };
     this.runs.set(tripId, run);
     const offered = await this.advance(run);
@@ -288,12 +320,19 @@ export class Dispatcher {
     while (!run.closed && !this.stopped) {
       run.wave++;
       if (run.wave > this.config.maxWaves) {
-        await this.finish(run, 'no_drivers');
+        // Only a complete search of the last radius may tell the rider "no captain".
+        await this.finish(run, run.incomplete ? 'search_incomplete' : 'no_drivers');
+        return 0;
+      }
+      // Lease renewal: a worker that lost the trip's lease stops here.
+      if (!(await this.store.renew(run.tripId, run.owner, this.config.leaseTtlMs))) {
+        await this.finish(run, 'lease_lost');
         return 0;
       }
       this.metrics.counters.waves++;
       run.radiusM = waveRadiusM(this.config, run.wave);
-      const candidates = await this.findCandidates(run, run.radiusM);
+      const { list: candidates, complete } = await this.findCandidates(run, run.radiusM, this.config.batchSize);
+      run.incomplete = !complete;
       if (candidates.length) run.lastCandidates = candidates;
       const sent = await this.offer(run, candidates, this.config.batchSize);
       if (sent > 0 || run.open.size > 0) {
@@ -307,7 +346,7 @@ export class Dispatcher {
   private schedule(run: Run) {
     if (run.timer) clearTimeout(run.timer);
     run.timer = setTimeout(() => {
-      this.onTimeout(run).catch((err) => console.error('dispatch wave error', err));
+      this.onTimeout(run).catch((err) => console.error('dispatch wave error', safeRedisError(err)));
     }, this.config.offerTimeoutMs);
     run.timer.unref?.();
   }
@@ -328,52 +367,93 @@ export class Dispatcher {
     await this.advance(run);
   }
 
-  /** Spatial search + eligibility filters. Never scans all captains; ≤ 1 MongoDB query per filter. */
-  private async findCandidates(run: Run, radiusM: number): Promise<NearbyCaptain[]> {
-    const t0 = process.hrtime.bigint();
-    let found: NearbyCaptain[];
-    try {
-      if (!this.location) throw new Error('no location runtime');
-      found = (
-        await this.location.service.findNearby({
+  /** One index search; snapshot data may provide candidates but cannot prove a complete live search. */
+  private async search(run: Run, radiusM: number, limit: number, exclude: Set<string>) {
+    if (this.location) {
+      try {
+        const res = await this.location.service.findNearby({
           lat: run.lat,
           lng: run.lng,
           radiusM,
           initialRadiusM: Math.min(this.config.initialRadiusM, radiusM),
-          limit: this.config.searchLimit,
+          limit,
           availableOnly: true, // Redis availability: excludes RESERVED / ON_TRIP (fast filter)
-        })
-      ).captains;
-    } catch {
-      // Redis unavailable / timed out: one bounded MongoDB geo query on the
-      // 30 s snapshots instead (degraded, never a full scan).
-      this.metrics.counters.degradedSearch++;
-      found = await this.eligibility.nearbyFromSnapshots(run.lat, run.lng, radiusM, this.config.searchLimit, this.config.fallbackMaxAgeMs);
+          exclude,
+        });
+        const c = this.metrics.counters;
+        c.searchFineCells += res.stats.fineCells;
+        c.searchCoarseCells += res.stats.coarseCells;
+        c.searchStoreCalls += res.stats.storeCalls;
+        this.metrics.h3Ms.record(res.stats.h3Ms);
+        this.metrics.storeMs.record(res.stats.storeMs);
+        if (res.complete) return { found: res.captains, complete: true };
+        this.metrics.counters.incompleteSearch++;
+      } catch {
+        this.metrics.counters.degradedSearch++;
+      }
     }
-    this.metrics.searchMs.record(ms(t0));
+    // Snapshot results are stale and cannot establish completeness for live captains.
+    try {
+      const found = await this.eligibility.nearbyFromSnapshots(run.lat, run.lng, radiusM, limit, this.config.fallbackMaxAgeMs, [...exclude]);
+      return { found, complete: false };
+    } catch {
+      return { found: [] as NearbyCaptain[], complete: false };
+    }
+  }
 
-    const t1 = process.hrtime.bigint();
-    let list = found.filter((c) => c.captainId && c.captainId !== run.riderId && !run.offeredIds.has(c.captainId) && c.distanceM <= radiusM);
-    if (list.length) {
-      const ids = list.map((c) => c.captainId);
-      const [counts, busy, vehicles] = await Promise.all([
-        this.store.openOfferCounts(ids, this.now()).catch(() => new Map<string, number>()),
-        this.eligibility.busyCaptains(ids),
-        this.config.matchVehicle && (run.vehicle.carKind || run.vehicle.transportType !== undefined)
-          ? this.eligibility.vehicleMatches(ids, run.vehicle)
-          : Promise.resolve(null),
-      ]);
-      list = list.filter(
-        (c) =>
-          (counts.get(c.captainId) ?? 0) < this.config.maxOffersPerCaptain &&
-          !busy.has(c.captainId) &&
-          (!vehicles || vehicles.has(c.captainId)),
-      );
+  /**
+   * Spatial search + eligibility filters. Never scans all captains; one
+   * MongoDB query per filter per read. If every one of the `searchLimit`
+   * nearest captains is filtered out (busy in MongoDB, reserved by another
+   * offer, wrong vehicle), the next nearest are read (excluding those already
+   * examined) until `need` eligible captains are found, the radius is
+   * exhausted, or maxCandidateScan is reached. `complete` is false only when
+   * a budget stopped the search with captains possibly left unexamined.
+   */
+  private async findCandidates(run: Run, radiusM: number, need: number): Promise<{ list: NearbyCaptain[]; complete: boolean }> {
+    const exclude = new Set<string>([run.riderId, ...run.offeredIds]);
+    const eligible: NearbyCaptain[] = [];
+    let limit = this.config.searchLimit;
+    let examined = 0;
+    let complete = true;
+    for (;;) {
+      const t0 = process.hrtime.bigint();
+      const res = await this.search(run, radiusM, limit, exclude);
+      this.metrics.searchMs.record(ms(t0));
+      if (!res.complete) complete = false;
+      const t1 = process.hrtime.bigint();
+      const fresh = res.found.filter((c) => c.captainId && !exclude.has(c.captainId) && c.distanceM <= radiusM);
+      examined += fresh.length;
+      if (fresh.length) {
+        const ids = fresh.map((c) => c.captainId);
+        const [counts, busy, vehicles] = await Promise.all([
+          this.store.openOfferCounts(ids, this.now()).catch(() => new Map<string, number>()),
+          this.eligibility.busyCaptains(ids),
+          this.config.matchVehicle && (run.vehicle.carKind || run.vehicle.transportType !== undefined)
+            ? this.eligibility.vehicleMatches(ids, run.vehicle)
+            : Promise.resolve(null),
+        ]);
+        for (const c of fresh) {
+          exclude.add(c.captainId);
+          if ((counts.get(c.captainId) ?? 0) < this.config.maxOffersPerCaptain && !busy.has(c.captainId) && (!vehicles || vehicles.has(c.captainId)))
+            eligible.push(c);
+        }
+      }
+      this.metrics.filterMs.record(ms(t1));
+      if (!res.complete) break;
+      // Not saturated: every captain within the radius has been examined.
+      if (eligible.length >= need || res.found.length < limit) break;
+      if (examined >= this.config.maxCandidateScan) {
+        this.metrics.counters.candidateScanExhausted++;
+        complete = eligible.length > 0; // some found: usable; none found: do not claim "no captain"
+        break;
+      }
+      this.metrics.counters.saturatedRequeries++;
+      limit = Math.min(limit * 4, this.config.maxCandidateScan - examined);
     }
     // Nearest first (straight-line distance; not road ETA), fresher fix wins ties.
-    list.sort((a, b) => a.distanceM - b.distanceM || b.lastUpdateAt - a.lastUpdateAt);
-    this.metrics.filterMs.record(ms(t1));
-    return list;
+    eligible.sort((a, b) => a.distanceM - b.distanceM || b.lastUpdateAt - a.lastUpdateAt);
+    return { list: eligible, complete };
   }
 
   /**
@@ -395,7 +475,14 @@ export class Dispatcher {
       if (slots <= 0) break;
       const picked = candidates.slice(idx, idx + slots).map((c) => c.captainId);
       idx += picked.length;
-      const added = await this.store.addOffers(run.tripId, picked, expiresAt, this.config.maxOffersPerCaptain);
+      const t0 = process.hrtime.bigint();
+      const added = await this.store.addOffers(run.tripId, picked, expiresAt, this.config.maxOffersPerCaptain, run.owner);
+      this.metrics.offerMs.record(ms(t0));
+      if (added === null) {
+        // Fenced out: another worker owns this trip's distribution now.
+        await this.finish(run, 'lease_lost');
+        break;
+      }
       if (!added.length) continue;
       if (run.closed) {
         await this.store.endOffers(run.tripId, added);
@@ -412,19 +499,26 @@ export class Dispatcher {
     return sent;
   }
 
-  private async finish(run: Run, reason: 'no_drivers' | 'closed' | 'assigned') {
+  private async finish(run: Run, reason: 'no_drivers' | 'search_incomplete' | 'closed' | 'assigned' | 'lease_lost') {
     if (run.closed) return;
     run.closed = true;
     if (run.timer) clearTimeout(run.timer);
     this.runs.delete(run.tripId);
-    if (reason === 'no_drivers') {
-      this.metrics.counters.noDrivers++;
-      this.send(
-        userRoom(run.riderId),
-        'trip:no_drivers',
-        { tripId: run.tripId, searchedRadiusKm: Math.round(run.radiusM / 100) / 10, waves: run.wave - 1 },
-        1,
-      );
+    if (reason === 'lease_lost') {
+      // Not ours any more: no events, no cleanup of state the new owner uses.
+      this.metrics.counters.leaseLost++;
+      return;
+    }
+    if (reason === 'no_drivers' || reason === 'search_incomplete') {
+      const info = { tripId: run.tripId, searchedRadiusKm: Math.round(run.radiusM / 100) / 10, waves: run.wave - 1 };
+      if (reason === 'no_drivers') {
+        this.metrics.counters.noDrivers++;
+        this.send(userRoom(run.riderId), 'trip:no_drivers', info, 1);
+      } else {
+        // The search was cut short by a budget: say so instead of "no captain".
+        this.metrics.counters.searchIncompleteResults++;
+        this.send(userRoom(run.riderId), 'trip:search_incomplete', { ...info, reason: 'search_budget' }, 1);
+      }
       const open = [...run.open];
       run.open.clear();
       await this.store.endOffers(run.tripId, open).catch(() => undefined);
@@ -442,8 +536,12 @@ export class Dispatcher {
     const run = this.runs.get(tripId);
     if (run && !run.closed) {
       run.open.delete(captainId);
-      const candidates = await this.findCandidates(run, run.radiusM);
-      await this.offer(run, candidates, 1);
+      if (!(await this.store.renew(run.tripId, run.owner, this.config.leaseTtlMs))) {
+        await this.finish(run, 'lease_lost');
+        return true;
+      }
+      const { list } = await this.findCandidates(run, run.radiusM, 1);
+      await this.offer(run, list, 1);
     }
     return true;
   }

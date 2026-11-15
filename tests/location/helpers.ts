@@ -3,6 +3,7 @@ import { DEFAULT_LOCATION_CONFIG, type LocationConfig } from '../../src/location
 import { cellFor } from '../../src/location/geo';
 import type { ActiveTripInfo, LocationSink, SnapshotItem, TripPoint } from '../../src/location/sink';
 import type { LocationFix } from '../../src/location/types';
+import { requireOrSkip } from '../support/infra';
 
 export const TEST_REDIS_URL = process.env.TEST_REDIS_URL || 'redis://127.0.0.1:6379/15';
 
@@ -21,8 +22,7 @@ export const tryRedis = async (url = TEST_REDIS_URL): Promise<Redis | null> => {
     return r;
   } catch {
     r.disconnect();
-    // eslint-disable-next-line no-console
-    console.warn(`Redis not reachable at ${url}; Redis-backed location tests are skipped`);
+    requireOrSkip('redis', 'test Redis is not reachable');
     return null;
   }
 };

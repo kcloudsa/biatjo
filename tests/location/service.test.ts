@@ -8,6 +8,7 @@ import type { LocationStore } from '../../src/location/store/LocationStore';
 import { MemoryLocationStore } from '../../src/location/store/MemoryLocationStore';
 import { createLocationRedis, RedisLocationStore } from '../../src/location/store/RedisLocationStore';
 import { deleteByPrefix, FakeSink, offset, sleep, testConfig, tryRedis, uniquePrefix } from './helpers';
+import { itInfra } from '../support/infra';
 
 const BASE: [number, number] = [31.95, 35.91];
 const TRIP = '64b000000000000000000001';
@@ -419,8 +420,8 @@ describe('Redis timeout and reconnection', () => {
     }
   });
 
-  it('times out fast, never queues, serves degraded, and recovers after reconnect', async () => {
-    if (!admin) return;
+  itInfra(['redis'], 'times out fast, never queues, serves degraded, and recovers after reconnect', async () => {
+    if (!admin) throw new Error('Redis admin client not connected');
     const targetPort = Number(new URL(process.env.TEST_REDIS_URL || 'redis://127.0.0.1:6379/15').port || 6379);
     const proxy = new FlakyProxy(targetPort);
     await proxy.start();

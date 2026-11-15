@@ -19,8 +19,11 @@ import { loadLocationConfig } from '../../src/location/config';
 import { RedisLocationStore } from '../../src/location/store/RedisLocationStore';
 import { cellFor } from '../../src/location/geo';
 import type { LocationFix } from '../../src/location/types';
+import { assertDisposableMongo, assertDisposableRedis } from '../../tests/support/safety';
 
 const URL = process.env.BENCH_REDIS_URL || 'redis://127.0.0.1:6379/14';
+// Drops / flushes below: refuse anything but a local disposable target.
+assertDisposableRedis(URL);
 const CENTER: [number, number] = [31.95, 35.91];
 const N = 2000;
 const QUERIES = 500;

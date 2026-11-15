@@ -14,6 +14,8 @@ import { Trip } from '../../src/models/TripModel';
 import UserModel from '../../src/models/userModel';
 import { setupSocket } from '../../Utils/SocketIO';
 import { generateAccessToken } from '../../Utils/tokenUtils';
+import { requireOrSkip } from '../support/infra';
+import { dropTestDatabase } from '../support/safety';
 
 export const SECRET = process.env.ACCESS_TOKEN_SECRET || 'access-secret';
 // Per-process database so parallel runs (e.g. an IDE jest --watch) do not collide.
@@ -46,15 +48,14 @@ export const connectDb = async (): Promise<boolean> => {
   try {
     await mongoose.connect(DB_URI, { serverSelectionTimeoutMS: 2000 });
     return true;
-  } catch {
-    // eslint-disable-next-line no-console
-    console.warn(`MongoDB not reachable at ${DB_URI}; security integration tests skipped`);
+  } catch (e) {
+    requireOrSkip('mongo', `${DB_URI}: ${(e as Error).message}`);
     return false;
   }
 };
 
 export const seed = async () => {
-  await mongoose.connection.dropDatabase();
+  await dropTestDatabase(mongoose.connection);
   await Promise.all([Trip.init(), Driver.init(), UserModel.init()]);
   await UserModel.collection.insertMany(
     Object.entries(USERS).map(([userID, role]) => ({

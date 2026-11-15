@@ -7,6 +7,7 @@ import path from 'path';
 import type Redis from 'ioredis';
 import { haversineM } from '../../src/location/geo';
 import { deleteByPrefix, offset, rng, TEST_REDIS_URL, tryRedis, uniquePrefix } from './helpers';
+import { itInfra } from '../support/infra';
 
 const BASE: [number, number] = [31.95, 35.91];
 
@@ -65,8 +66,7 @@ describe('multiple Node.js instances sharing the spatial index', () => {
     redis.disconnect();
   });
 
-  it('captains registered on either instance are found from both, matching brute force', async () => {
-    if (!redis) return;
+  itInfra(['redis'], 'captains registered on either instance are found from both, matching brute force', async () => {
     const r = rng(5);
     const drivers = Array.from({ length: 1000 }, (_, i) => {
       const dist = 5000 * Math.sqrt(r());
@@ -86,8 +86,7 @@ describe('multiple Node.js instances sharing the spatial index', () => {
     expect(expected.length).toBeGreaterThan(100);
   }, 60_000);
 
-  it('the same captain connected to both instances: newest fix wins, one cell, sessions counted across instances', async () => {
-    if (!redis) return;
+  itInfra(['redis'], 'the same captain connected to both instances: newest fix wins, one cell, sessions counted across instances', async () => {
     const t0 = Date.now();
     await A.call('online', { drivers: [{ id: 'twin', lat: BASE[0], lng: BASE[1] }] });
     const fixes = Array.from({ length: 200 }, (_, i) => {
@@ -109,8 +108,7 @@ describe('multiple Node.js instances sharing the spatial index', () => {
     expect((await B.call('search', { lat: last.lat, lng: last.lng, radiusM: 50, availableOnly: false })).captains).toHaveLength(0);
   }, 60_000);
 
-  it('concurrent sweeps on both instances report each expired captain exactly once', async () => {
-    if (!redis) return;
+  itInfra(['redis'], 'concurrent sweeps on both instances report each expired captain exactly once', async () => {
     const future = Date.now() + 11 * 60_000; // past offlineAfterMs for everyone
     const [a, b] = await Promise.all([A.call('sweep', { now: future }), B.call('sweep', { now: future })]);
     const all = [...a.offlined, ...b.offlined];

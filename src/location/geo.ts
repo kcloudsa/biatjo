@@ -117,3 +117,93 @@ export const coveringCells = (lat: number, lng: number, resolution: number, radi
   const step = planExpandingSearch(lat, lng, resolution, radiusM, radiusM).next().value as SearchStep;
   return step.newCells;
 };
+
+/** Number of cells in gridDisk(origin, k) away from pentagons. */
+export const diskCellCount = (k: number) => 3 * k * k + 3 * k + 1;
+
+export type SearchLevel = 'fine' | 'coarse';
+
+/** One step of an adaptive search: cells (at `level`) not read by earlier steps. */
+export interface AdaptiveStep {
+  radiusM: number;
+  level: SearchLevel;
+  newCells: string[];
+  /** The next step would exceed maxCells: no cells, and the plan ends here. */
+  overBudget?: boolean;
+}
+
+/**
+ * Expanding search plan over two indexes (radius doubles each step, the last
+ * step is maxRadiusM):
+ *  - fine (res 9) rings while the fine cover of the radius stays within
+ *    fineCellBudget cells: same cells, same results as before;
+ *  - beyond that, the coarse parent-cell index: the coarse cover of the
+ *    radius (same coveringK bound, at the coarse resolution) contains every
+ *    captain within the radius, so completeness is kept while the number of
+ *    cells read grows ~7x slower per resolution level.
+ * Coarse steps revisit area already covered by fine steps; callers
+ * de-duplicate captains. With coarseResolution = 0 only fine steps are
+ * produced (previous behaviour).
+ *
+ * Cell counts are computed from k before any ring list is built, so a step
+ * that would push the total over maxCells yields `overBudget` instead of
+ * materialising (e.g.) a 100k-cell gridDisk.
+ */
+export function* planAdaptiveSearch(
+  lat: number,
+  lng: number,
+  fineResolution: number,
+  coarseResolution: number,
+  initialRadiusM: number,
+  maxRadiusM: number,
+  fineCellBudget: number,
+  maxCells = Infinity,
+): Generator<AdaptiveStep> {
+  const fineOrigin = latLngToCell(lat, lng, fineResolution);
+  const coarseOrigin = coarseResolution > 0 ? latLngToCell(lat, lng, coarseResolution) : null;
+  let radius = Math.min(Math.max(initialRadiusM, 1), maxRadiusM);
+  let prevFineK = -1;
+  let prevCoarseK = -1;
+  let coarse = false;
+  let total = 0;
+  const rings = (origin: string, from: number, k: number) => {
+    const out: string[] = [];
+    const disk = gridDiskDistances(origin, k);
+    for (let d = from + 1; d < disk.length; d++) for (const c of disk[d]) out.push(c);
+    return out;
+  };
+  for (;;) {
+    let level: SearchLevel = 'fine';
+    let newCells: string[] = [];
+    if (!coarse) {
+      const k = coveringK(fineOrigin, radius);
+      if (coarseOrigin && diskCellCount(k) > fineCellBudget) coarse = true;
+      else if (k > prevFineK) {
+        const estimate = diskCellCount(k) - (prevFineK >= 0 ? diskCellCount(prevFineK) : 0);
+        if (total + estimate > maxCells) {
+          yield { radiusM: radius, level, newCells: [], overBudget: true };
+          return;
+        }
+        newCells = rings(fineOrigin, prevFineK, k);
+        prevFineK = k;
+      }
+    }
+    if (coarse && coarseOrigin) {
+      level = 'coarse';
+      const k = coveringK(coarseOrigin, radius);
+      if (k > prevCoarseK) {
+        const estimate = diskCellCount(k) - (prevCoarseK >= 0 ? diskCellCount(prevCoarseK) : 0);
+        if (total + estimate > maxCells) {
+          yield { radiusM: radius, level, newCells: [], overBudget: true };
+          return;
+        }
+        newCells = rings(coarseOrigin, prevCoarseK, k);
+        prevCoarseK = k;
+      }
+    }
+    total += newCells.length;
+    yield { radiusM: radius, level, newCells };
+    if (radius >= maxRadiusM) return;
+    radius = Math.min(radius * 2, maxRadiusM);
+  }
+}

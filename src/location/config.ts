@@ -83,6 +83,26 @@ export interface LocationConfig {
 
   // ---- redis ----
   redisCommandTimeoutMs: number;
+  /** Coarse resolution written during the staged migration; independent of search activation. */
+  indexWriteCoarseResolution: number;
+  /** Stable instance identifier used by the shared writer-compatibility gate. */
+  indexWriterId: string;
+
+  // ---- nearby search (see docs/h3-sparse-search-investigation.md) ----
+  /**
+   * Resolution of the coarse parent-cell index kept next to the res-9 index
+   * (0 disables it). Used only when the fine ring cover of a search radius
+   * would exceed searchFineCellBudget cells.
+   */
+  searchCoarseResolution: number;
+  /** Largest fine-cell cover read cell by cell before switching to the coarse index. */
+  searchFineCellBudget: number;
+  /** Hard cap on cells read by one search; beyond it the search returns complete=false. */
+  searchMaxCells: number;
+  /** Latency budget of one search; checked between steps; exceeded = complete=false. */
+  searchTimeoutMs: number;
+  /** Cells per Redis script call (calls of one step run pipelined, not one after another). */
+  searchCellsPerCall: number;
 }
 
 const num = (env: NodeJS.ProcessEnv, key: string, def: number): number => {
@@ -137,6 +157,13 @@ export const DEFAULT_LOCATION_CONFIG: LocationConfig = {
   tripAuthNegativeTtlMs: 5_000,
   requireTokenAuth: false,
   redisCommandTimeoutMs: 1_000,
+  indexWriteCoarseResolution: 0,
+  indexWriterId: '',
+  searchCoarseResolution: 0,
+  searchFineCellBudget: 2_500,
+  searchMaxCells: 20_000,
+  searchTimeoutMs: 2_000,
+  searchCellsPerCall: 500,
 };
 
 export const loadLocationConfig = (
@@ -173,9 +200,27 @@ export const loadLocationConfig = (
     tripAuthNegativeTtlMs: num(env, 'LOCATION_TRIP_AUTH_NEGATIVE_TTL_MS', d.tripAuthNegativeTtlMs),
     requireTokenAuth: bool(env, 'LOCATION_REQUIRE_TOKEN_AUTH', d.requireTokenAuth),
     redisCommandTimeoutMs: num(env, 'LOCATION_REDIS_COMMAND_TIMEOUT_MS', d.redisCommandTimeoutMs),
+    indexWriteCoarseResolution: num(env, 'LOCATION_INDEX_WRITE_COARSE_RESOLUTION', d.indexWriteCoarseResolution),
+    indexWriterId: env.LOCATION_INDEX_WRITER_ID || d.indexWriterId,
+    searchCoarseResolution: num(env, 'LOCATION_SEARCH_COARSE_RESOLUTION', d.searchCoarseResolution),
+    searchFineCellBudget: num(env, 'LOCATION_SEARCH_FINE_CELL_BUDGET', d.searchFineCellBudget),
+    searchMaxCells: num(env, 'LOCATION_SEARCH_MAX_CELLS', d.searchMaxCells),
+    searchTimeoutMs: num(env, 'LOCATION_SEARCH_TIMEOUT_MS', d.searchTimeoutMs),
+    searchCellsPerCall: num(env, 'LOCATION_SEARCH_CELLS_PER_CALL', d.searchCellsPerCall),
     ...overrides,
   };
-  if (cfg.h3Resolution < 0 || cfg.h3Resolution > 15) cfg.h3Resolution = d.h3Resolution;
+  if (!Number.isInteger(cfg.h3Resolution) || cfg.h3Resolution < 0 || cfg.h3Resolution > 15) cfg.h3Resolution = d.h3Resolution;
   if (cfg.offlineAfterMs < cfg.staleAfterMs) cfg.offlineAfterMs = cfg.staleAfterMs;
+  // The coarse index must be strictly coarser than the fine one (0 = off).
+  if (!(Number.isInteger(cfg.searchCoarseResolution) && cfg.searchCoarseResolution > 0 && cfg.searchCoarseResolution < cfg.h3Resolution)) {
+    cfg.searchCoarseResolution = 0;
+  }
+  if (!(Number.isInteger(cfg.indexWriteCoarseResolution) &&
+    cfg.indexWriteCoarseResolution > 0 &&
+    cfg.indexWriteCoarseResolution < cfg.h3Resolution)) cfg.indexWriteCoarseResolution = 0;
+  if (cfg.indexWriterId && !/^[A-Za-z0-9._-]{1,128}$/.test(cfg.indexWriterId)) {
+    throw new Error('LOCATION_INDEX_WRITER_ID must use safe identifier characters');
+  }
+  if (cfg.searchCellsPerCall < 1) cfg.searchCellsPerCall = d.searchCellsPerCall;
   return cfg;
 };

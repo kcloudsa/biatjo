@@ -2,6 +2,7 @@
 import type Redis from 'ioredis';
 import { MemoryDispatchStore, RedisDispatchStore, type DispatchStore } from '../../src/dispatch/store';
 import { deleteByPrefix, tryRedis, uniquePrefix } from '../location/helpers';
+import { itInfra } from '../support/infra';
 
 let redis: Redis | null = null;
 const prefixes: string[] = [];
@@ -28,11 +29,10 @@ const factories: [string, () => DispatchStore | null][] = [
   ],
 ];
 
-describe.each(factories)('%s dispatch store', (_n, factory) => {
+describe.each(factories)('%s dispatch store', (name, factory) => {
   const run = (title: string, fn: (s: DispatchStore) => Promise<void>) =>
-    it(title, async () => {
-      const s = factory();
-      if (s) await fn(s);
+    itInfra(name === 'redis' ? ['redis'] : [], title, async () => {
+      await fn(factory()!);
     });
   const later = () => Date.now() + 60_000;
 

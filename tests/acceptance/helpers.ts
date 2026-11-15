@@ -10,6 +10,7 @@ import { Driver } from '../../src/models/DriverModel';
 import OfferModel from '../../src/models/offerModel';
 import { ACTIVE_ASSIGNMENT_STATUSES, Trip } from '../../src/models/TripModel';
 import UserModel from '../../src/models/userModel';
+import { dropTestDatabase } from '../support/safety';
 
 /**
  * Infrastructure for the acceptance race tests. MongoDB (replica set) and
@@ -23,18 +24,18 @@ export const allowSkip = () => String(process.env.ALLOW_SKIP_INFRA || '').toLowe
 export const connectInfra = async (): Promise<{ redis: Redis } | null> => {
   try {
     await mongoose.connect(DB_URI, { serverSelectionTimeoutMS: 3000 });
-  } catch (e) {
+  } catch {
     if (allowSkip()) return null;
-    throw new Error(`MongoDB is required for acceptance tests (${DB_URI}): ${(e as Error).message}. Set ALLOW_SKIP_INFRA=true to skip.`);
+    throw new Error('MongoDB is required for acceptance tests. Set ALLOW_SKIP_INFRA=true to skip.');
   }
   const redis = new Redis(REDIS_URL, { lazyConnect: true, maxRetriesPerRequest: 1, connectTimeout: 2000, retryStrategy: () => null });
   try {
     await redis.connect();
     await redis.ping();
-  } catch (e) {
+  } catch {
     redis.disconnect();
     if (allowSkip()) return null;
-    throw new Error(`Redis is required for acceptance tests (${REDIS_URL}): ${(e as Error).message}. Set ALLOW_SKIP_INFRA=true to skip.`);
+    throw new Error('Redis is required for acceptance tests. Set ALLOW_SKIP_INFRA=true to skip.');
   }
   return { redis };
 };
@@ -43,7 +44,7 @@ export const CAPTAINS = Array.from({ length: 100 }, (_, i) => `cap${i}`);
 export const P = { lat: 32.88, lng: 13.19 };
 
 export const seed = async () => {
-  await mongoose.connection.dropDatabase(); // per-process test database only (DB_URI)
+  await dropTestDatabase(mongoose.connection); // per-process test database only (DB_URI)
   await Promise.all([Trip.init(), Driver.init(), UserModel.init(), OfferModel.init()]);
   await Driver.insertMany(CAPTAINS.map((driverId) => ({ driverId, online: true })));
 };

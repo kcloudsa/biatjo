@@ -5,8 +5,11 @@
 import mongoose from 'mongoose';
 import { Driver } from '../../src/models/DriverModel';
 import { MongoLocationSink } from '../../src/location/sink';
+import { assertDisposableMongo, assertDisposableRedis } from '../../tests/support/safety';
 
 const URI = process.env.BENCH_DB_URI || 'mongodb://127.0.0.1:27017/byatjo_bench_flush';
+// Drops / flushes below: refuse anything but a local disposable target.
+assertDisposableMongo(URI);
 
 const maxBlock = async (fn: () => Promise<unknown>) => {
   let max = 0;

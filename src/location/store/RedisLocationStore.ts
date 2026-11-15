@@ -1,4 +1,5 @@
 import Redis, { type RedisOptions } from 'ioredis';
+import { cellToParent } from 'h3-js';
 import type {
   AvailabilityState,
   CaptainLocation,
@@ -17,6 +18,14 @@ import {
   SWEEP_LUA,
   UPDATE_LUA,
 } from './redisScripts';
+import { validateRedisUrl } from '../redisUrl';
+import {
+  getVerifiedGeneration,
+  heartbeatWriter,
+  indexStateKey,
+  indexWriterKey,
+  unregisterWriter,
+} from '../indexMigration';
 
 type ScriptFn = (...args: (string | number)[]) => Promise<any>;
 type LocationRedis = Redis & {
@@ -28,6 +37,8 @@ type LocationRedis = Redis & {
   locReadCells: ScriptFn;
   locSweep: ScriptFn;
 };
+
+const isRedisEnded = (redis: Redis) => redis.status === 'end';
 
 /**
  * ioredis options for the location hot path: fail fast instead of queueing.
@@ -45,9 +56,9 @@ export const locationRedisOptions = (commandTimeoutMs: number): RedisOptions => 
 });
 
 export const createLocationRedis = (url: string, commandTimeoutMs: number): Redis =>
-  new Redis(url, locationRedisOptions(commandTimeoutMs));
+  new Redis(validateRedisUrl(url), locationRedisOptions(commandTimeoutMs));
 
-/** Max cells passed to one READ_CELLS call (keeps each script short). */
+/** Default max cells passed to one READ_CELLS call (keeps each script short). */
 const CELLS_PER_CALL = 500;
 
 export class RedisLocationStore implements LocationStore {
@@ -55,8 +66,14 @@ export class RedisLocationStore implements LocationStore {
   private readonly r: LocationRedis;
   private readonly seenKey: string;
   private readonly cellPrefix: string;
+  /** Coarse parent-cell index sets. */
+  private readonly coarsePrefix: string;
+  private readonly coarseRes: number;
   private readonly driverPrefix: string;
   private readonly sessionPrefix: string;
+  private readonly writerId: string;
+  private verifiedRunId: string | null = null;
+  private verifiedGeneration: string | null = null;
 
   constructor(
     redis: Redis,
@@ -68,8 +85,8 @@ export class RedisLocationStore implements LocationStore {
     const define = (name: string, keys: number, lua: string) => {
       if (!(r as any)[name]) r.defineCommand(name, { numberOfKeys: keys, lua });
     };
-    define('locUpdate', 3, UPDATE_LUA);
-    define('locSetOnline', 3, SET_ONLINE_LUA);
+    define('locUpdate', 5, UPDATE_LUA);
+    define('locSetOnline', 5, SET_ONLINE_LUA);
     define('locSetOffline', 3, SET_OFFLINE_LUA);
     define('locEndSession', 2, END_SESSION_LUA);
     define('locSetAvail', 1, SET_AVAIL_LUA);
@@ -78,8 +95,11 @@ export class RedisLocationStore implements LocationStore {
     this.r = r;
     this.seenKey = `${keyPrefix}seen`;
     this.cellPrefix = `${keyPrefix}c:`;
+    this.coarsePrefix = `${keyPrefix}p:`;
+    this.coarseRes = opts.coarseResolution ?? 0;
     this.driverPrefix = `${keyPrefix}d:`;
     this.sessionPrefix = `${keyPrefix}s:`;
+    this.writerId = opts.indexWriterId ?? '';
   }
 
   get client(): Redis {
@@ -87,6 +107,8 @@ export class RedisLocationStore implements LocationStore {
   }
 
   private dk = (id: string) => this.driverPrefix + id;
+  /** Coarse parent of a fine cell ('' when the coarse index is disabled). */
+  private pcell = (cell: string) => (this.coarseRes > 0 ? cellToParent(cell, this.coarseRes) : '');
   private sk = (id: string) => this.sessionPrefix + id;
 
   private fixArgs(fix: LocationFix): (string | number)[] {
@@ -108,8 +130,13 @@ export class RedisLocationStore implements LocationStore {
       this.dk(fix.captainId),
       this.seenKey,
       this.sk(fix.captainId),
+      indexStateKey(this.keyPrefix),
+      indexWriterKey(this.keyPrefix, this.writerId),
       ...this.fixArgs(fix),
       this.opts.sessionTtlMs,
+      this.coarsePrefix,
+      this.pcell(fix.cell),
+      this.coarseRes,
     );
   }
 
@@ -121,6 +148,7 @@ export class RedisLocationStore implements LocationStore {
       this.cellPrefix,
       captainId,
       this.opts.offlineRetentionMs,
+      this.coarsePrefix,
     );
   }
 
@@ -129,11 +157,16 @@ export class RedisLocationStore implements LocationStore {
       this.dk(fix.captainId),
       this.seenKey,
       this.sk(fix.captainId),
+      indexStateKey(this.keyPrefix),
+      indexWriterKey(this.keyPrefix, this.writerId),
       ...this.fixArgs(fix),
       this.opts.maxSpeedMps,
       this.opts.gpsJitterM,
       this.opts.maxConsecutiveRejects,
       this.opts.sessionTtlMs,
+      this.coarsePrefix,
+      this.pcell(fix.cell),
+      this.coarseRes,
     );
     const outcome = res[0] as UpdateOutcome;
     if (outcome !== 'OK') return { outcome };
@@ -149,6 +182,7 @@ export class RedisLocationStore implements LocationStore {
       sessionId,
       now,
       this.opts.sessionTtlMs,
+      this.coarsePrefix,
     );
     return Number(live);
   }
@@ -177,18 +211,42 @@ export class RedisLocationStore implements LocationStore {
     };
   }
 
-  async readCells(cells: string[], minReceivedAt: number, availableOnly: boolean) {
+  async readCells(
+    cells: string[],
+    minReceivedAt: number,
+    availableOnly: boolean,
+    level: 'fine' | 'coarse' = 'fine',
+    generation = '',
+    resolution = this.coarseRes,
+  ) {
+    if (level === 'coarse' && !generation) return { scanned: 0, candidates: [], calls: 0 };
+    const per = this.opts.cellsPerCall ?? CELLS_PER_CALL;
+    const chunks: string[][] = [];
+    for (let i = 0; i < cells.length; i += per) chunks.push(cells.slice(i, i + per));
+    // All chunks of a step are sent at once (auto-pipelined): one network
+    // round trip for the step instead of one per chunk.
+    const results: [number, string[], number][] = await Promise.all(
+      chunks.map((chunk) =>
+        this.r.locReadCells(
+          level === 'coarse' ? `${this.coarsePrefix}${generation}:` : this.cellPrefix,
+          this.driverPrefix,
+          minReceivedAt,
+          availableOnly ? '1' : '0',
+          level === 'coarse' ? 'pcell' : 'cell',
+          generation,
+          indexStateKey(this.keyPrefix),
+          `${this.keyPrefix}index:writer:`,
+          1,
+          level === 'coarse' ? resolution : 0,
+          ...chunk,
+        ),
+      ),
+    );
     let scanned = 0;
+    const safe = level !== 'coarse' || results.every(([, , ready]) => Number(ready) === 1);
+    if (!safe) return { scanned: 0, candidates: [], calls: chunks.length, safe: false };
     const candidates: CellCandidate[] = [];
-    for (let i = 0; i < cells.length; i += CELLS_PER_CALL) {
-      const chunk = cells.slice(i, i + CELLS_PER_CALL);
-      const [n, flat]: [number, string[]] = await this.r.locReadCells(
-        this.cellPrefix,
-        this.driverPrefix,
-        minReceivedAt,
-        availableOnly ? '1' : '0',
-        ...chunk,
-      );
+    for (const [n, flat] of results) {
       scanned += Number(n);
       for (let j = 0; j < flat.length; j += 5) {
         candidates.push({
@@ -200,7 +258,7 @@ export class RedisLocationStore implements LocationStore {
         });
       }
     }
-    return { scanned, candidates };
+    return { scanned, candidates, calls: chunks.length, safe: true };
   }
 
   async sweep(now: number, batch = 5_000): Promise<SweepResult> {
@@ -213,6 +271,7 @@ export class RedisLocationStore implements LocationStore {
       now - this.opts.offlineAfterMs,
       batch,
       this.opts.offlineRetentionMs,
+      this.coarsePrefix,
     );
     return { unindexed, offlined };
   }
@@ -221,7 +280,45 @@ export class RedisLocationStore implements LocationStore {
     await this.r.ping();
   }
 
+  async getCoarseIndexGeneration(resolution: number): Promise<string | null> {
+    const runId = (await this.r.info('server')).match(/^run_id:([^\r\n]+)/m)?.[1] ?? null;
+    if (!runId) return null;
+    const generation = await getVerifiedGeneration(this.r, this.keyPrefix, resolution, runId);
+    this.verifiedRunId = generation ? runId : null;
+    this.verifiedGeneration = generation;
+    return generation;
+  }
+
+  async checkCoarseIndexRunIdentity(generation: string, resolution: number): Promise<boolean> {
+    if (this.verifiedRunId === null || this.verifiedGeneration !== generation) return false;
+    const runId = (await this.r.info('server')).match(/^run_id:([^\r\n]+)/m)?.[1] ?? null;
+    if (runId === this.verifiedRunId) return true;
+    await getVerifiedGeneration(this.r, this.keyPrefix, resolution, runId ?? '');
+    this.verifiedRunId = null;
+    this.verifiedGeneration = null;
+    return false;
+  }
+
+  async heartbeatIndexWriter(leaseMs: number): Promise<void> {
+    if (!this.writerId) return;
+    await heartbeatWriter(this.r, this.keyPrefix, this.writerId, this.coarseRes, leaseMs);
+  }
+
+  async unregisterIndexWriter(): Promise<void> {
+    if (!this.writerId || isRedisEnded(this.r)) return;
+    await unregisterWriter(this.r, this.keyPrefix, this.writerId);
+  }
+
   async close(): Promise<void> {
-    if (this.ownsClient) this.r.disconnect();
+    if (!this.ownsClient || isRedisEnded(this.r)) return;
+    try {
+      await this.r.quit();
+    } finally {
+      if (!isRedisEnded(this.r)) {
+        const ended = new Promise<void>((resolve) => this.r.once('end', resolve));
+        this.r.disconnect();
+        await ended;
+      }
+    }
   }
 }

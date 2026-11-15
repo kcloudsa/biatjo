@@ -6,7 +6,7 @@
  * activity reported by INFO persistence (bytes appended to the AOF per second,
  * fsync delays, fork time).
  *
- *   BENCH_REDIS_URL=redis://127.0.0.1:6380/0 npx ts-node --transpile-only bench/location/redisPersistence.bench.ts
+ *   BENCH_REDIS_URL=redis://127.0.0.1:6380/12 npx ts-node --transpile-only bench/location/redisPersistence.bench.ts
  *
  * Start the server under test with the persistence mode to compare, e.g.
  *   valkey-server --port 6380 --appendonly yes --appendfsync everysec --save ""
@@ -17,8 +17,11 @@ import { cellFor } from '../../src/location/geo';
 import { loadLocationConfig } from '../../src/location/config';
 import { storeOptionsFrom } from '../../src/location/runtime';
 import { RedisLocationStore } from '../../src/location/store/RedisLocationStore';
+import { assertDisposableMongo, assertDisposableRedis } from '../../tests/support/safety';
 
-const URL = process.env.BENCH_REDIS_URL || 'redis://127.0.0.1:6380/0';
+const URL = process.env.BENCH_REDIS_URL || 'redis://127.0.0.1:6380/12';
+// Drops / flushes below: refuse anything but a local disposable target.
+assertDisposableRedis(URL);
 const CAPTAINS = Number(process.env.CAPTAINS || 2000);
 const INTERVAL_MS = Number(process.env.INTERVAL_MS || 1000);
 const DURATION_S = Number(process.env.DURATION_S || 30);

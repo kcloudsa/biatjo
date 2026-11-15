@@ -26,6 +26,15 @@ export interface DispatchConfig {
   maxRadiusM: number;
   /** Candidates read from the spatial index per wave (nearest first). */
   searchLimit: number;
+  /**
+   * When every candidate of a search is filtered out (busy, reserved, …) and
+   * the search was saturated (returned `searchLimit` captains), the next
+   * nearest are read, up to this many candidates per wave. Beyond it the wave
+   * is reported as incomplete, never as "no captain".
+   */
+  maxCandidateScan: number;
+  /** Distribution lease TTL; renewed at every wave and decline. */
+  leaseTtlMs: number;
   /** A captain holding this many open offers is not offered more (RESERVED). */
   maxOffersPerCaptain: number;
   /** Match Trip.carKind / Trip.transportType against the captain's Car (no such rule existed before: default off). */
@@ -64,6 +73,8 @@ export const loadDispatchConfig = (
     // Legacy searched up to 50 km; keep that reach for the last wave.
     maxRadiusM: num(env, 'DISPATCH_MAX_RADIUS_M', 50_000, 100),
     searchLimit: num(env, 'DISPATCH_SEARCH_LIMIT', 50, 1),
+    maxCandidateScan: num(env, 'DISPATCH_MAX_CANDIDATE_SCAN', 500, 1),
+    leaseTtlMs: num(env, 'DISPATCH_LEASE_TTL_MS', 0, 0),
     maxOffersPerCaptain: num(env, 'DISPATCH_MAX_OFFERS_PER_CAPTAIN', 1, 1),
     matchVehicle: bool(env, 'DISPATCH_MATCH_VEHICLE', false),
     scheduledMode: env.DISPATCH_SCHEDULED_MODE === 'h3' ? 'h3' : 'broadcast',
@@ -74,6 +85,9 @@ export const loadDispatchConfig = (
   };
   if (cfg.initialRadiusM > cfg.maxRadiusM) cfg.initialRadiusM = cfg.maxRadiusM;
   if (cfg.batchSize > cfg.maxPendingPerTrip) cfg.batchSize = cfg.maxPendingPerTrip;
+  if (cfg.maxCandidateScan < cfg.searchLimit) cfg.maxCandidateScan = cfg.searchLimit;
+  // Default lease: two offer timeouts (renewed every wave), at least 15 s.
+  if (!cfg.leaseTtlMs) cfg.leaseTtlMs = Math.max(cfg.offerTimeoutMs * 2, 15_000);
   return cfg;
 };
 

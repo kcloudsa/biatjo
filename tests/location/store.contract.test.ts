@@ -10,6 +10,7 @@ import type { LocationStore } from '../../src/location/store/LocationStore';
 import { MemoryLocationStore } from '../../src/location/store/MemoryLocationStore';
 import { RedisLocationStore } from '../../src/location/store/RedisLocationStore';
 import { deleteByPrefix, makeFix, offset, rng, testConfig, tryRedis, uniquePrefix } from './helpers';
+import { itInfra } from '../support/infra';
 
 const cfg = testConfig();
 const opts = storeOptionsFrom(cfg);
@@ -43,13 +44,11 @@ const factories: [string, Factory][] = [
   ],
 ];
 
-describe.each(factories)('%s store', (_name, factory) => {
+describe.each(factories)('%s store', (name, factory) => {
   let store: LocationStore;
   const run = (title: string, fn: () => Promise<void>) =>
-    it(title, async () => {
-      const s = factory();
-      if (!s) return; // Redis not available
-      store = s;
+    itInfra(name === 'redis' ? ['redis'] : [], title, async () => {
+      store = factory()!;
       await fn();
     });
 
@@ -218,8 +217,8 @@ describe.each(factories)('%s store', (_name, factory) => {
 });
 
 describe('redis store self-healing', () => {
-  it('removes dangling cell memberships during search', async () => {
-    if (!redis) return;
+  itInfra(['redis'], 'removes dangling cell memberships during search', async () => {
+    if (!redis) throw new Error('Redis client not connected');
     const p = uniquePrefix('heal');
     prefixes.push(p);
     const store = new RedisLocationStore(redis, opts, p, false);

@@ -23,6 +23,8 @@ import {
   SCHEDULE_LEAD_MS,
   statusOnAccept,
 } from '../../src/SocketEvent/scheduledTrips';
+import { itInfra, requireOrSkip } from '../support/infra';
+import { dropTestDatabase } from '../support/safety';
 
 const MIN = 60 * 1000;
 const DB_URI =
@@ -54,21 +56,16 @@ beforeAll(async () => {
   try {
     await mongoose.connect(DB_URI, { serverSelectionTimeoutMS: 2000 });
     dbAvailable = true;
-  } catch {
-    // eslint-disable-next-line no-console
-    console.warn(`MongoDB not reachable at ${DB_URI}; skipping scheduled trip integration tests`);
+  } catch (e) {
+    requireOrSkip('mongo', `${DB_URI}: ${(e as Error).message}`);
   }
 });
 afterAll(async () => {
-  if (dbAvailable) await mongoose.connection.dropDatabase();
+  if (dbAvailable) await dropTestDatabase(mongoose.connection);
   await mongoose.disconnect();
 });
 
-const itDb = (name: string, fn: () => Promise<void>) =>
-  it(name, async () => {
-    if (!dbAvailable) return;
-    await fn();
-  });
+const itDb = (name: string, fn: () => Promise<void>) => itInfra(['mongo'], name, fn);
 
 describe('scheduled trips over sockets', () => {
   let httpServer: HttpServer;
@@ -116,7 +113,7 @@ describe('scheduled trips over sockets', () => {
 
   beforeAll(async () => {
     if (!dbAvailable) return;
-    await mongoose.connection.dropDatabase();
+    await dropTestDatabase(mongoose.connection);
     await Promise.all([Trip.init(), Driver.init(), UserModel.init()]);
 
     const verifiedUser = (userID: string, role: string) => ({

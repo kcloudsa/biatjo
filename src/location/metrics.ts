@@ -24,6 +24,7 @@ export class LocationMetrics {
     storeErrors: 0,
     /** 'error' events of the Redis client (connection resets, reconnect attempts). */
     redisClientErrors: 0,
+    indexWriterHeartbeatErrors: 0,
     sweepErrors: 0,
     sessionEndErrors: 0,
     hydrations: 0,

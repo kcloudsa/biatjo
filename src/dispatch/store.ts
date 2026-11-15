@@ -9,15 +9,22 @@ import type Redis from 'ioredis';
  */
 export interface DispatchStore {
   readonly kind: 'redis' | 'memory' | 'fallback';
-  /** Acquire the distribution lock of a trip (false = already being distributed). */
+  /** Acquire the distribution lease of a trip (false = another owner holds it). Atomic. */
   claim(tripId: string, owner: string, ttlMs: number): Promise<boolean>;
+  /** Extends the lease only if `owner` still holds it. Atomic. */
+  renew(tripId: string, owner: string, ttlMs: number): Promise<boolean>;
+  /** Deletes the lease only if `owner` holds it. Atomic. */
   release(tripId: string, owner: string): Promise<void>;
   /**
    * Records open offers, atomically per captain: a captain is added only if
    * this trip was never offered to them AND they hold fewer than
    * `maxPerCaptain` open offers. Returns the captains actually offered.
+   *
+   * Fencing: when `owner` is given, nothing is written unless `owner` still
+   * holds the trip's lease, checked in the same atomic step; the result is
+   * then `null` (lease lost: the caller must stop distributing).
    */
-  addOffers(tripId: string, captainIds: string[], expiresAt: number, maxPerCaptain: number): Promise<string[]>;
+  addOffers(tripId: string, captainIds: string[], expiresAt: number, maxPerCaptain: number, owner?: string): Promise<string[] | null>;
   /** Closes open offers (decline / timeout / trip closed). */
   endOffers(tripId: string, captainIds: string[]): Promise<void>;
   /** Every captain ever offered this trip. */
@@ -35,13 +42,16 @@ export interface DispatchStore {
 const TRIP_TTL_MS = 60 * 60_000;
 
 /**
- * Atomic offer insert (Redis). KEYS[1] = offered set of the trip.
- * ARGV: capPrefix, tripId, expiresAt, now, maxPerCaptain, ttlMs, ids...
- * Single Redis primary (keys derived in the script; Cluster needs hash tags).
+ * Atomic offer insert (Redis). KEYS[1] = offered set of the trip, KEYS[2] = lease.
+ * ARGV: capPrefix, tripId, expiresAt, now, maxPerCaptain, ttlMs, owner ('' = no fencing), ids...
+ * Returns {'LOST'} when fencing fails, else {'OK', added...}.
+ * Per-captain keys are derived in the script: single Redis primary only
+ * (not Redis Cluster safe; see docs/dispatch-performance-remediation.md).
  */
 const ADD_OFFERS_LUA = `
-local added = {}
-for i = 7, #ARGV do
+if ARGV[7] ~= '' and redis.call('GET', KEYS[2]) ~= ARGV[7] then return {'LOST'} end
+local added = {'OK'}
+for i = 8, #ARGV do
   local id = ARGV[i]
   local ck = ARGV[1] .. id
   redis.call('ZREMRANGEBYSCORE', ck, '-inf', ARGV[4])
@@ -56,13 +66,54 @@ redis.call('PEXPIRE', KEYS[1], ARGV[6])
 return added
 `;
 
+/** Lease acquire: set if absent, or refresh if already ours. KEYS[1] lease; ARGV owner, ttl. */
+const CLAIM_LUA = `
+local cur = redis.call('GET', KEYS[1])
+if cur and cur ~= ARGV[1] then return 0 end
+redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+return 1
+`;
+
+/** Lease renew: only by the current owner. */
+const RENEW_LUA = `
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+redis.call('PEXPIRE', KEYS[1], ARGV[2])
+return 1
+`;
+
+/** Lease release: only by the current owner. */
+const RELEASE_LUA = `
+if redis.call('GET', KEYS[1]) == ARGV[1] then redis.call('DEL', KEYS[1]) end
+return 1
+`;
+
+/**
+ * Forget a trip atomically: close every captain's open offer for it, drop the
+ * offered set and the lease. KEYS[1] offered set, KEYS[2] lease; ARGV capPrefix, tripId.
+ * Returns the captains that had been offered the trip.
+ */
+const CLEAR_TRIP_LUA = `
+local ids = redis.call('SMEMBERS', KEYS[1])
+for _, id in ipairs(ids) do redis.call('ZREM', ARGV[1] .. id, ARGV[2]) end
+redis.call('DEL', KEYS[1], KEYS[2])
+return ids
+`;
+
 export class MemoryDispatchStore implements DispatchStore {
   readonly kind: 'memory' | 'fallback' = 'memory';
   private readonly locks = new Map<string, { owner: string; exp: number }>();
   private readonly offeredSets = new Map<string, { ids: Set<string>; exp: number }>();
   private readonly open = new Map<string, Map<string, number>>(); // captain -> trip -> expiresAt
 
-  constructor(private readonly now: () => number = Date.now) {}
+  /**
+   * @param adoptMissingLocks When true (degraded fallback for a Redis store),
+   * a fenced addOffers on a trip without a lease adopts it: the in-process
+   * store cannot know what Redis held. Otherwise a missing lease = lost.
+   */
+  constructor(
+    private readonly now: () => number = Date.now,
+    private readonly adoptMissingLocks = false,
+  ) {}
 
   sizes() {
     return { locks: this.locks.size, trips: this.offeredSets.size, captains: this.open.size };
@@ -75,11 +126,30 @@ export class MemoryDispatchStore implements DispatchStore {
     return true;
   }
 
+  async renew(tripId: string, owner: string, ttlMs: number) {
+    const l = this.locks.get(tripId);
+    if (!l || l.owner !== owner || l.exp <= this.now()) {
+      if (!l && this.adoptMissingLocks) return this.claim(tripId, owner, ttlMs);
+      return false;
+    }
+    l.exp = this.now() + ttlMs;
+    return true;
+  }
+
   async release(tripId: string, owner: string) {
     if (this.locks.get(tripId)?.owner === owner) this.locks.delete(tripId);
   }
 
-  async addOffers(tripId: string, ids: string[], expiresAt: number, maxPerCaptain: number) {
+  private holds(tripId: string, owner: string, expiresAt: number) {
+    const l = this.locks.get(tripId);
+    if (l && l.exp > this.now()) return l.owner === owner;
+    if (!this.adoptMissingLocks) return false;
+    this.locks.set(tripId, { owner, exp: Math.max(expiresAt, this.now()) + 5_000 });
+    return true;
+  }
+
+  async addOffers(tripId: string, ids: string[], expiresAt: number, maxPerCaptain: number, owner?: string) {
+    if (owner !== undefined && !this.holds(tripId, owner, expiresAt)) return null;
     let s = this.offeredSets.get(tripId);
     if (!s) this.offeredSets.set(tripId, (s = { ids: new Set(), exp: 0 }));
     s.exp = this.now() + TRIP_TTL_MS;
@@ -157,42 +227,60 @@ export class MemoryDispatchStore implements DispatchStore {
  *   <p>offered:<trip>   SET        captains ever offered (TTL 1 h)
  *   <p>cap:<captain>    ZSET       trip -> offer expiry (open offers)
  */
+type Script = (...a: (string | number)[]) => Promise<any>;
+type DispatchRedis = Redis & { dspAddOffers: Script; dspClaim: Script; dspRenew: Script; dspRelease: Script; dspClearTrip: Script };
+
 export class RedisDispatchStore implements DispatchStore {
   readonly kind = 'redis' as const;
+  private readonly r: DispatchRedis;
   constructor(
-    private readonly r: Redis,
+    redis: Redis,
     private readonly p = 'dsp:',
-  ) {}
+  ) {
+    // Scripts derive per-captain keys at run time: not valid on Redis Cluster.
+    if ((redis as any).isCluster) throw new Error('RedisDispatchStore requires a single Redis primary (Redis Cluster is not supported)');
+    const r = redis as DispatchRedis;
+    const define = (name: string, keys: number, lua: string) => {
+      if (!(r as any)[name]) r.defineCommand(name, { numberOfKeys: keys, lua });
+    };
+    define('dspAddOffers', 2, ADD_OFFERS_LUA);
+    define('dspClaim', 1, CLAIM_LUA);
+    define('dspRenew', 1, RENEW_LUA);
+    define('dspRelease', 1, RELEASE_LUA);
+    define('dspClearTrip', 2, CLEAR_TRIP_LUA);
+    this.r = r;
+  }
+
+  private lock = (tripId: string) => `${this.p}lock:${tripId}`;
 
   async claim(tripId: string, owner: string, ttlMs: number) {
-    const key = `${this.p}lock:${tripId}`;
-    if ((await this.r.set(key, owner, 'PX', ttlMs, 'NX')) === 'OK') return true;
-    if ((await this.r.get(key)) === owner) {
-      await this.r.pexpire(key, ttlMs);
-      return true;
-    }
-    return false;
+    return Number(await this.r.dspClaim(this.lock(tripId), owner, ttlMs)) === 1;
+  }
+
+  async renew(tripId: string, owner: string, ttlMs: number) {
+    return Number(await this.r.dspRenew(this.lock(tripId), owner, ttlMs)) === 1;
   }
 
   async release(tripId: string, owner: string) {
-    const key = `${this.p}lock:${tripId}`;
-    if ((await this.r.get(key)) === owner) await this.r.del(key);
+    await this.r.dspRelease(this.lock(tripId), owner);
   }
 
-  async addOffers(tripId: string, ids: string[], expiresAt: number, maxPerCaptain: number) {
+  async addOffers(tripId: string, ids: string[], expiresAt: number, maxPerCaptain: number, owner?: string) {
     if (!ids.length) return [];
-    const r = this.r as Redis & { dspAddOffers?: (...a: (string | number)[]) => Promise<string[]> };
-    if (!r.dspAddOffers) r.defineCommand('dspAddOffers', { numberOfKeys: 1, lua: ADD_OFFERS_LUA });
-    return r.dspAddOffers!(
+    const res: string[] = await this.r.dspAddOffers(
       `${this.p}offered:${tripId}`,
+      this.lock(tripId),
       `${this.p}cap:`,
       tripId,
       expiresAt,
       Date.now(),
       maxPerCaptain,
       TRIP_TTL_MS,
+      owner ?? '',
       ...ids,
     );
+    if (res[0] === 'LOST') return null;
+    return res.slice(1);
   }
 
   async endOffers(tripId: string, ids: string[]) {
@@ -231,11 +319,8 @@ export class RedisDispatchStore implements DispatchStore {
     return score !== null && Number(score) > now;
   }
 
-  async clearTrip(tripId: string) {
-    const ids = await this.offered(tripId);
-    await this.endOffers(tripId, ids);
-    await this.r.del(`${this.p}offered:${tripId}`, `${this.p}lock:${tripId}`);
-    return ids;
+  async clearTrip(tripId: string): Promise<string[]> {
+    return this.r.dspClearTrip(`${this.p}offered:${tripId}`, this.lock(tripId), `${this.p}cap:`, tripId);
   }
 }
 
@@ -252,7 +337,7 @@ export class FallbackDispatchStore implements DispatchStore {
     private readonly onDegraded: () => void,
     now: () => number = Date.now,
   ) {
-    this.memory = new MemoryDispatchStore(now);
+    this.memory = new MemoryDispatchStore(now, true);
   }
 
   private async run<T>(fn: (s: DispatchStore) => Promise<T>): Promise<T> {
@@ -267,11 +352,14 @@ export class FallbackDispatchStore implements DispatchStore {
   claim(t: string, o: string, ttl: number) {
     return this.run((s) => s.claim(t, o, ttl));
   }
+  renew(t: string, o: string, ttl: number) {
+    return this.run((s) => s.renew(t, o, ttl));
+  }
   release(t: string, o: string) {
     return this.run((s) => s.release(t, o));
   }
-  addOffers(t: string, ids: string[], exp: number, max: number) {
-    return this.run((s) => s.addOffers(t, ids, exp, max));
+  addOffers(t: string, ids: string[], exp: number, max: number, owner?: string) {
+    return this.run((s) => s.addOffers(t, ids, exp, max, owner));
   }
   endOffers(t: string, ids: string[]) {
     return this.run((s) => s.endOffers(t, ids));
