@@ -151,16 +151,25 @@ export const startScheduledTripPromoter = (io: Server, intervalMs = 60_000) => {
   scheduledPromoterTimer.unref();
 };
 
+/** A rider's trips still waiting for a captain (included in trip:sync). */
+export const OPEN_TRIP_STATUSES: TripStatus[] = ['requested', 'negotiating'];
+
 /**
  * Called when a user (re)connects / identifies: join their personal room
- * and the rooms of their scheduled / active trips, then send the current
- * state of those trips as 'trip:sync' so nothing missed while offline is lost.
+ * and the rooms of their trips, then send the current state of those trips
+ * as 'trip:sync' so nothing missed while offline is lost:
+ *  - as captain or rider: scheduled / active trips;
+ *  - as rider: also their open requests (requested / negotiating), so the
+ *    rider keeps receiving offers and negotiation updates after a reconnect.
  */
 export const syncUserTrips = async (socket: Socket, userId: string) => {
   socket.join(userRoom(userId));
+  const assigned = ['scheduled', ...ACTIVE_TRIP_STATUSES];
   const trips = await Trip.find({
-    $or: [{ driverId: userId }, { riderId: userId }],
-    status: { $in: ['scheduled', ...ACTIVE_TRIP_STATUSES] },
+    $or: [
+      { driverId: userId, status: { $in: assigned } },
+      { riderId: userId, status: { $in: [...OPEN_TRIP_STATUSES, ...assigned] } },
+    ],
   }).sort({ tripTime: 1 });
   for (const t of trips) socket.join(tripRoom(String(t._id)));
   socket.emit('trip:sync', { userId, trips });

@@ -55,8 +55,8 @@ export const locationRedisOptions = (commandTimeoutMs: number): RedisOptions => 
   enableAutoPipelining: true,
 });
 
-export const createLocationRedis = (url: string, commandTimeoutMs: number): Redis =>
-  new Redis(validateRedisUrl(url), locationRedisOptions(commandTimeoutMs));
+export const createLocationRedis = (url: string, commandTimeoutMs: number, env: NodeJS.ProcessEnv = process.env): Redis =>
+  new Redis(validateRedisUrl(url, env), locationRedisOptions(commandTimeoutMs));
 
 /** Default max cells passed to one READ_CELLS call (keeps each script short). */
 const CELLS_PER_CALL = 500;

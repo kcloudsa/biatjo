@@ -1,4 +1,4 @@
-import { generateAccessToken, verifyAccessToken } from '../../src/Utils/tokenUtils';
+import { generateAccessToken, verifyAccessToken } from '../../Utils/tokenUtils';
 
 describe('tokenUtils', () => {
   it('generates and verifies an access token', () => {

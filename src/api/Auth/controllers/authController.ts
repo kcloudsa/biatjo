@@ -275,33 +275,18 @@ export const registerHandler = async (req: Request, res: Response) => {
 };
 export const registerDriverHandler = async (req: Request, res: Response) => {
   try {
-    if (req.body && req.body.UserID) {
-      const { UserID } = req.body;
-      if (!UserID)
-        return res.status(400).json({
-          success: false,
-          message: 'UserID is required',
-          error: 'UserID_REQUIRED',
-        });
-      // const otp = generateOTP();
-      // const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
-      // await sendVerificationEmail(email, otp);
-      //     return res.status(200).json({
-      //       success: true,
-      //       message:
-      //         'Registration successful. Please check your email for a verification code.',
-      //       data: { expiresAt },
-      //     });
-    }
-  } catch (err) {
-    // console.error('Inline OTP register flow error:', err);
-    console.error('registerDrive  flow error:', err);
-  }
-
-  try {
     let license: ILicenses = {} as ILicenses;
     let car: ICar = {} as ICar;
-    const { role, driver, UserID } = req.body;
+    const { role, driver } = req.body || {};
+    // The route is authenticated and requireSelf already checked that a
+    // body UserID is the caller's own id (or the caller is an admin).
+    const UserID: string | undefined = req.body?.UserID || (req as any).user?.id;
+    if (!UserID)
+      return res.status(400).json({
+        success: false,
+        message: 'UserID is required',
+        error: 'UserID_REQUIRED',
+      });
     const existingUser = await UserModel.findOne({
       userID: UserID,
     });
@@ -409,7 +394,8 @@ export const registerDriverHandler = async (req: Request, res: Response) => {
         carManufacture: driver?.car?.Manufacture || '',
         plateNum: driver?.car?.plateNum || '',
         userId: UserID,
-        carKind: driver?.car?.carKind || '',
+        // Optional: '' is not a valid enum value, so leave it unset
+        carKind: driver?.car?.carKind || undefined,
       } as ICar;
 
       // Save car to the database
@@ -1147,6 +1133,8 @@ export const loginHandler = (
               },
               token: accessToken,
               accessToken,
+              // Mobile clients have no cookie jar: also return it in the body
+              refreshToken,
             },
           });
         });
@@ -1238,6 +1226,8 @@ export const loginDashHandler = (
               },
               token: accessToken,
               accessToken,
+              // Mobile clients have no cookie jar: also return it in the body
+              refreshToken,
             },
           });
         });
@@ -1255,7 +1245,10 @@ export const loginDashHandler = (
 
 export const refreshHandler = async (req: Request, res: Response) => {
   try {
-    const refreshToken = (req as any).cookies?.refreshToken;
+    // Cookie (web) or JSON body (mobile apps)
+    const fromBody = (req as any).body?.refreshToken;
+    const refreshToken =
+      (req as any).cookies?.refreshToken || (typeof fromBody === 'string' && fromBody ? fromBody : undefined);
     if (!refreshToken)
       return res.status(401).json({
         success: false,
@@ -1308,8 +1301,9 @@ export const refreshHandler = async (req: Request, res: Response) => {
 export const logoutHandler = async (req: Request, res: Response) => {
   try {
     // Step 1: Delete refresh token from database
-    const refreshToken = (req as any).body?.refreshToken;
-    if (refreshToken) {
+    // Revoke this device's refresh token (JSON body or cookie)
+    const refreshToken = (req as any).body?.refreshToken || (req as any).cookies?.refreshToken;
+    if (refreshToken && typeof refreshToken === 'string') {
       try {
         await deleteRefreshToken(refreshToken);
       } catch (err) {

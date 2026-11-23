@@ -3,7 +3,7 @@ import mongoose from 'mongoose';
 import { Trip } from '../models/TripModel';
 import { Driver } from '../models/DriverModel';
 import UserModel from '../models/userModel';
-import { tripRoom } from '../SocketEvent/Rooms';
+import { tripRoom, userRoom } from '../SocketEvent/Rooms';
 import { TripStatus } from '../interfaces/ITrip';
 import { CarKindEnum } from '../interfaces/ICar';
 import { logger } from '../../Utils/Logger';
@@ -34,6 +34,42 @@ export const DRIVER_ONLY_STATUSES = [
   'running',
   'completed',
 ];
+
+/**
+ * `trip:completed` payload, identical for the socket action and
+ * POST /api/trips/complete: superset of both former shapes
+ * ({ success, trip } and { tripId, fare }).
+ */
+export const tripCompletedPayload = (trip: any) => ({
+  success: true,
+  tripId: String(trip._id),
+  fare: trip.fare,
+  trip,
+});
+
+/**
+ * `trip:accepted` payload, identical for trip:accept, offer:accept and
+ * POST /api/trips/accept.
+ */
+export const tripAcceptedPayload = (trip: any, driverId: string) => ({
+  tripId: String(trip._id),
+  driverId,
+  riderId: trip.riderId,
+  status: trip.status,
+  agreedFare: trip.fare,
+});
+
+/**
+ * After a new assignment (any channel): puts every socket of the rider and
+ * the captain in the trip room, then emits `trip:accepted` there. The joins
+ * mean an acceptance over HTTP or through an offer still reaches both apps
+ * and their later trip events.
+ */
+export const announceTripAccepted = (io: Server, trip: any, driverId: string) => {
+  const room = tripRoom(String(trip._id));
+  io.in([userRoom(trip.riderId), userRoom(driverId)]).socketsJoin(room);
+  io.to(room).emit('trip:accepted', tripAcceptedPayload(trip, driverId));
+};
 
 // export default (io: Server, socket: Socket) => {
 //   /**
@@ -466,16 +502,8 @@ export default (io: Server, socket: Socket, dispatcher: Dispatcher, acceptance: 
 
       const o = await acceptance.acceptTrip({ tripId, captainId: me, riderId, amount, offerVersion, idempotencyKey, channel: 'socket' });
       if (o.success) socket.join(tripRoom(tripId)); // ensure driver joins
-      if (o.created) {
-        // Notify once, only for a new assignment (not for retries)
-        io.to(tripRoom(tripId)).emit('trip:accepted', {
-          tripId,
-          driverId: me,
-          riderId: o.trip.riderId,
-          status: o.trip.status,
-          agreedFare: o.trip.fare,
-        });
-      }
+      // Notify once, only for a new assignment (not for retries)
+      if (o.created) announceTripAccepted(io, o.trip, me);
       cb?.(toAck(o));
     } catch (err) {
       console.error('Error in trip:accept', err);
@@ -835,10 +863,8 @@ export default (io: Server, socket: Socket, dispatcher: Dispatcher, acceptance: 
       await driver.save();
       refreshCaptainAvailability(driver.driverId);
       const roomName = tripRoom(tripId);
-      io.to(roomName).emit('trip:completed', {
-        success: true,
-        trip,
-      });
+      // Same payload as POST /api/trips/complete (see tripCompletedPayload)
+      io.to(roomName).emit('trip:completed', tripCompletedPayload(trip));
 
       cb?.({ success: true, trip });
     } catch (err) {
@@ -1754,6 +1780,8 @@ export default (io: Server, socket: Socket, dispatcher: Dispatcher, acceptance: 
         const o = await acceptance.acceptOffer({ offerId, actorId: me });
         if (o.created) {
           const offer = o.offer;
+          // Same assignment event as trip:accept, then the offer status
+          announceTripAccepted(io, o.trip, String(offer.driverId));
           io.to(tripRoom(String(offer.tripId))).emit('offer:update', {
             success: true,
             offerId: offer._id,

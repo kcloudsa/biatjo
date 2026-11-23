@@ -7,7 +7,7 @@ import { RedisDispatchStore } from '../../src/dispatch/store';
 import { storeOptionsFrom } from '../../src/location/runtime';
 import { createLocationRedis, locationRedisOptions, RedisLocationStore } from '../../src/location/store/RedisLocationStore';
 import { makeFix, testConfig } from '../location/helpers';
-import { safeRedisError, validateRedisUrl } from '../../src/location/redisUrl';
+import { resolveRedisUrl, safeRedisError, validateRedisUrl } from '../../src/location/redisUrl';
 
 const compatibilityTest = process.env.REDIS_COMPAT_TEST === '1' ? it : it.skip;
 
@@ -55,16 +55,42 @@ describe('Redis connection safety', () => {
   it('accepts local redis:// and rediss:// URLs, and rejects remote plaintext without echoing credentials', () => {
     expect(validateRedisUrl('redis://localhost:6379/0')).toBe('redis://localhost:6379/0');
     expect(validateRedisUrl("'redis://127.0.0.1:6379/15';")).toBe('redis://127.0.0.1:6379/15');
-    expect(validateRedisUrl('rediss://user:secret@redis.example.invalid:6379/0')).toContain('rediss://');
-    expect(() => validateRedisUrl('redis://user:secret@redis.example.invalid:6379/0')).toThrow(
+    expect(validateRedisUrl('rediss://user:secret@redis.example.invalid:6379/0', {})).toContain('rediss://');
+    expect(() => validateRedisUrl('redis://user:secret@redis.example.invalid:6379/0', {})).toThrow(
       'Remote Redis connections must use rediss://',
     );
-    expect(() => createLocationRedis('redis://user:secret@redis.example.invalid:6379/0', 1_000)).toThrow(
+    expect(() => createLocationRedis('redis://user:secret@redis.example.invalid:6379/0', 1_000, {})).toThrow(
       'Remote Redis connections must use rediss://',
     );
     expect(safeRedisError(new Error('connect failed to redis://user:secret@redis.example.invalid:6379/0'))).not.toContain(
       'secret',
     );
+  });
+
+  it('allows remote plaintext only with the explicit REDIS_TLS=false opt-in', () => {
+    const insecure = { REDIS_TLS: 'false' };
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      expect(validateRedisUrl('redis://user:pw@redis.example.invalid:6379/0', insecure)).toContain('redis://');
+      expect(() => validateRedisUrl('rediss://user:pw@redis.example.invalid:6379/0', insecure)).toThrow('conflicts');
+      expect(() => validateRedisUrl('redis://user:pw@redis.example.invalid:6379/0', { REDIS_TLS: 'true' })).toThrow(
+        'Remote Redis connections must use rediss://',
+      );
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('builds the URL from REDIS_HOST / PORT / USERNAME / PASSWORD / TLS; REDIS_URL wins', () => {
+    expect(resolveRedisUrl({})).toBeUndefined();
+    expect(
+      resolveRedisUrl({ REDIS_HOST: 'h.example.invalid', REDIS_PORT: '17168', REDIS_PASSWORD: 'p@ss:/w', REDIS_TLS: 'false' }),
+    ).toBe('redis://default:p%40ss%3A%2Fw@h.example.invalid:17168/0');
+    expect(resolveRedisUrl({ REDIS_HOST: 'h.example.invalid', REDIS_USERNAME: 'app', REDIS_PASSWORD: 'x' })).toBe(
+      'rediss://app:x@h.example.invalid:6379/0',
+    );
+    expect(resolveRedisUrl({ REDIS_URL: 'redis://127.0.0.1:6379/1', REDIS_HOST: 'ignored' })).toBe('redis://127.0.0.1:6379/1');
+    expect(() => resolveRedisUrl({ REDIS_HOST: 'h', REDIS_PORT: 'abc' })).toThrow('REDIS_PORT');
   });
 
   it('sets bounded Redis connection and command timeouts with reconnect enabled', () => {

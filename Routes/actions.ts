@@ -24,7 +24,7 @@ import {
 // IMPORTANT: align with socket code
 import { tripRoom, userRoom } from '../src/SocketEvent/Rooms';
 import { DRIVERS_ONLINE_ROOM } from '../src/SocketEvent/UserIdentify';
-import { DRIVER_ONLY_STATUSES } from '../src/SocketEvent/Trip';
+import { announceTripAccepted, DRIVER_ONLY_STATUSES, tripCompletedPayload } from '../src/SocketEvent/Trip';
 import type { Dispatcher } from '../src/dispatch/Dispatcher';
 import { HTTP_STATUS, type AcceptanceService } from '../src/acceptance/AcceptanceService';
 import { refreshCaptainAvailability } from '../src/acceptance/availability';
@@ -332,15 +332,8 @@ router.post(
         });
       }
 
-      if (o.created) {
-        getIO(req).to(tripRoom(tripId)).emit('trip:accepted', {
-          tripId,
-          driverId: me.id,
-          riderId,
-          status: o.trip.status,
-          agreedFare: o.trip.fare,
-        });
-      }
+      // Joins the rider's and captain's sockets to the trip room, then notifies
+      if (o.created) announceTripAccepted(getIO(req), o.trip, me.id);
 
       return res.json({ success: true, trip: o.trip, result: o.result });
     } catch (err) {
@@ -680,7 +673,8 @@ router.post(
       }
 
       const io = getIO(req);
-      io.to(tripRoom(tripId)).emit('trip:completed', { tripId, fare: trip.fare });
+      // Same payload as the socket trip:completed action
+      io.to(tripRoom(tripId)).emit('trip:completed', tripCompletedPayload(trip));
 
       return res.json({ success: true, trip });
     } catch (err) {

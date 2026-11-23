@@ -8,6 +8,7 @@ import { MongoLocationSink, type LocationSink } from './sink';
 import type { LocationStore, StoreOptions } from './store/LocationStore';
 import { MemoryLocationStore } from './store/MemoryLocationStore';
 import { createLocationRedis, RedisLocationStore } from './store/RedisLocationStore';
+import { resolveRedisUrl, safeRedisError } from './redisUrl';
 
 export interface LocationRuntime {
   service: LocationService;
@@ -70,11 +71,23 @@ export const createLocationRuntime = (opts: LocationRuntimeOptions = {}): Locati
 
   let store = opts.store;
   if (!store) {
-    const redisUrl = env.REDIS_URL;
+    // REDIS_URL, or REDIS_HOST/PORT/USERNAME/PASSWORD/TLS (see redisUrl.ts)
+    const redisUrl = resolveRedisUrl(env);
     if (opts.redis) store = new RedisLocationStore(opts.redis, storeOptionsFrom(config, writerId), config.keyPrefix, false);
     else if (redisUrl) {
-      const client = createLocationRedis(redisUrl, config.redisCommandTimeoutMs);
-      client.on('error', () => metrics.inc('redisClientErrors'));
+      const client = createLocationRedis(redisUrl, config.redisCommandTimeoutMs, env);
+      // ioredis reconnects by itself (retryStrategy); log state changes,
+      // at most one error line per 30 s, never the URL or password.
+      let lastErrorLog = 0;
+      client.on('error', (err) => {
+        metrics.inc('redisClientErrors');
+        if (Date.now() - lastErrorLog > 30_000) {
+          lastErrorLog = Date.now();
+          console.error('[redis] connection error:', safeRedisError(err));
+        }
+      });
+      client.on('reconnecting', (ms: number) => console.warn(`[redis] reconnecting in ${ms} ms`));
+      client.on('ready', () => console.log('[redis] connected'));
       store = new RedisLocationStore(client, storeOptionsFrom(config, writerId), config.keyPrefix, true);
     } else store = new MemoryLocationStore(storeOptionsFrom(config));
   }

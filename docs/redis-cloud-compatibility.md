@@ -2,6 +2,12 @@
 
 The application keeps `ioredis`. Location and dispatch share the location runtime's client, created from `REDIS_URL`. `rediss://` enables TLS through ioredis. Remote `redis://` endpoints are rejected before connecting; plain `redis://` remains available for loopback development.
 
+## Unencrypted fallback (databases without TLS)
+
+Some plans (for example the Redis Cloud free trial) offer no TLS. For those, set `REDIS_TLS=false`: remote `redis://` is then accepted and a warning is logged at startup. The password and all data then cross the network in clear text, so use this only for development or trials. Production must use a TLS-enabled database (`rediss://`, no `REDIS_TLS=false`). `REDIS_TLS=false` together with a `rediss://` URL is refused as a conflict. Certificate verification is never disabled.
+
+Instead of `REDIS_URL` you can set `REDIS_HOST`, `REDIS_PORT` (default 6379), `REDIS_USERNAME` (default `default`), `REDIS_PASSWORD`, `REDIS_DB` (default 0) and `REDIS_TLS`. `REDIS_URL` takes precedence when both are set.
+
 ## Required configuration
 
 | Variable | Purpose |

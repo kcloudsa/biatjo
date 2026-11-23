@@ -8,6 +8,7 @@ import {
   registerSessionSerialization,
 } from './strategies';
 import { authenticateJWT } from './middlewares';
+import { requireSelf } from '../../middlewares/tripAuth';
 import {
   registerHandler,
   otpRegisterHandler,
@@ -37,7 +38,15 @@ registerSessionSerialization(passport);
 
 // Auth routes
 router.post('/register', registerHandler);
-router.post('/registerDriver', registerDriverHandler);
+// Authenticated: a user can only turn their own account into a captain
+// (admins may do it for others). Without this, anyone knowing a userID got
+// tokens for that account.
+router.post(
+  '/registerDriver',
+  authenticateJWT(passport),
+  requireSelf('UserID', 'body', true),
+  registerDriverHandler,
+);
 router.post('/otp/register', otpRegisterHandler);
 router.post('/otp/resend', otpRegisterHandler);
 router.post('/otp/verify', otpVerifyHandler);

@@ -32,8 +32,17 @@ export const storeRefreshToken = async (
 ): Promise<void> => {
   const expiresAt = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000); // 365 days
 
-  // Remove any existing refresh tokens for this user
-  await RefreshTokenModel.deleteMany({ userId });
+  // One refresh token per device/session: a login on a new device must not
+  // sign the user out elsewhere. Keep at most MAX_REFRESH_TOKENS_PER_USER,
+  // dropping the oldest ones.
+  const keep = maxRefreshTokensPerUser() - 1;
+  const older = await RefreshTokenModel.find({ userId }, { _id: 1 })
+    .sort({ createdAt: -1 })
+    .skip(keep)
+    .lean();
+  if (older.length) {
+    await RefreshTokenModel.deleteMany({ _id: { $in: older.map((t) => t._id) } });
+  }
 
   // Store new refresh token
   await RefreshTokenModel.create({
@@ -41,6 +50,12 @@ export const storeRefreshToken = async (
     token: refreshToken,
     expiresAt,
   });
+};
+
+/** Max concurrent refresh tokens (devices) per user; default 10. */
+export const maxRefreshTokensPerUser = (): number => {
+  const n = Number(process.env.MAX_REFRESH_TOKENS_PER_USER);
+  return Number.isInteger(n) && n >= 1 ? n : 10;
 };
 
 export const verifyRefreshToken = async (

@@ -1,6 +1,6 @@
 import 'dotenv/config';
 import { H3IndexMigration } from './h3IndexMigration';
-import { safeRedisError } from './redisUrl';
+import { resolveRedisUrl, safeRedisError } from './redisUrl';
 
 const command = process.argv[2];
 const args = process.argv.slice(3).filter((arg) => arg !== '--authorize-remote');
@@ -8,10 +8,10 @@ const remoteAuthorized =
   process.argv.includes('--authorize-remote') &&
   process.env.H3_MIGRATION_REMOTE_AUTHORIZED === 'true' &&
   process.env.H3_MIGRATION_LOCAL_TESTS_PASSED === 'true';
-const redisUrl = process.env.REDIS_URL;
+const redisUrl = resolveRedisUrl(process.env);
 
 const run = async () => {
-  if (!redisUrl) throw new Error('REDIS_URL is required');
+  if (!redisUrl) throw new Error('REDIS_URL or REDIS_HOST is required');
   if (!['initialize', 'start', 'backfill', 'verify', 'status', 'rollback'].includes(command)) {
     throw new Error('Usage: npm run h3-index:migrate -- <initialize|start|backfill|verify|status|rollback> [args]');
   }
